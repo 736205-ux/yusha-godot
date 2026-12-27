@@ -97,6 +97,15 @@ func _ready():
     tex["monster"] = load("res://assets/monster2.png")
     tex["grandma"] = load("res://assets/npc_grandma.png")
     tex["elder"] = load("res://assets/npc_elder.png")
+    for g in ["m", "f"]:
+        for cls in ["hero", "knight", "mage", "priest", "thief", "hunter"]:
+            tex["hero_%s_%s" % [g, cls]] = load("res://assets/hero_%s_%s.png" % [g, cls])
+    for cid in ["barn", "yun", "lina", "shadow", "fei"]:
+        tex["char_" + cid] = load("res://assets/char_%s.png" % cid)
+    for nk in ["influ", "mayor", "star", "joke", "gossip", "granny", "elder", "taxi", "teacher", "scam", "fortune", "guru", "ring", "lotto", "pres"]:
+        tex["npc_" + nk] = load("res://assets/npc_%s.png" % nk)
+    for mk in ["turkeyrice", "onion", "fish", "shrimp", "bowl", "bun", "cup", "fruit", "sheep", "monkey", "lantern", "zombie", "tower", "turtle", "dragon", "demon", "trotter", "wind", "box", "disc", "sausage", "lion", "tree", "train", "jar", "puppet", "chip", "plane", "tetra", "umbrella", "duck", "rock"]:
+        tex["mon_" + mk] = load("res://assets/mon_%s.png" % mk)
     for pn in ["house1", "shophouse", "farmhouse", "cityhouse", "stall1", "stall2", "banyan", "palm", "sakura", "pine", "bamboo", "rock", "pond", "temple", "lighthouse", "lantern", "gate", "mill"]:
         tex["prop_" + pn] = load("res://assets/prop_%s.png" % pn)
     play_music("bgm_title")
@@ -107,13 +116,11 @@ func play_music(n: String):
     if music_name == n and $Music.playing:
         return
     music_name = n
-    var s = load("res://audio/%s.wav" % n)
-    if s is AudioStreamWAV:
-        s.loop_mode = AudioStreamWAV.LOOP_FORWARD
-        s.loop_begin = 0
-        s.loop_end = int(s.get_length() * s.mix_rate)
+    var s = load("res://audio/%s.ogg" % n)
+    if s is AudioStreamOggVorbis:
+        s.loop = true
     $Music.stream = s
-    $Music.volume_db = -3
+    $Music.volume_db = -6
     if music_on:
         $Music.play()
 
@@ -311,6 +318,21 @@ func sprite(name: String, feet: Vector2, height: float, mod := Color.WHITE, flip
     else:
         draw_texture_rect(tx, Rect2(feet.x - w / 2, feet.y - height, w, height), false, mod)
 
+func member_sprite(m: Dictionary) -> String:
+    var id = str(m.get("id", "hero"))
+    if id != "hero" and tex.has("char_" + id):
+        return "char_" + id
+    var g = str(G.get("gender", create_gender))
+    var key = "hero_%s_%s" % [g, str(m.get("cls", "hero"))]
+    return key if tex.has(key) else "hero"
+
+func npc_sprite(kind: String) -> String:
+    var map = {"influ": "npc_influ", "mayor": "npc_mayor", "star": "npc_star", "joke": "npc_joke",
+        "gossip": "npc_gossip", "granny": "npc_granny", "taxi": "npc_taxi", "teacher": "npc_teacher",
+        "scam": "npc_scam", "lotto": "npc_lotto", "fortune": "npc_fortune", "ring": "npc_ring",
+        "invest": "npc_guru", "guru": "npc_guru", "pres": "npc_pres", "thief": "hero_m_thief"}
+    return map.get(kind, "npc_granny")
+
 func nameplate(c: Vector2, txt: String, size := 26):
     var w = font.get_string_size(txt, HORIZONTAL_ALIGNMENT_LEFT, -1, size).x + 36.0
     panel(Rect2(c.x - w / 2, c.y - 23, w, 42), Color(0.07, 0.11, 0.24, 0.8), Color(GOLD, 0.85), 21)
@@ -478,7 +500,7 @@ func draw_create():
     draw_rect(Rect2(0, 0, 720, 1280), Color(0.04, 0.07, 0.16, 0.55))
     panel(Rect2(36, 70, 648, 1130), Color(0.07, 0.11, 0.24, 0.94), GOLD, 28)
     label("創建勇者", Vector2(36, 150), 54, Color(1, 0.9, 0.55), HORIZONTAL_ALIGNMENT_CENTER, 648, 5)
-    sprite("hero", Vector2(290, 430), 230)
+    sprite("hero_%s_%s" % [create_gender, create_cls], Vector2(290, 430), 230)
     sprite("yaya", Vector2(450, 430), 150)
     label("芽芽會全程陪你環島！", Vector2(36, 478), 28, CREAM, HORIZONTAL_ALIGNMENT_CENTER, 648)
     add_btn(Rect2(90, 505, 400, 76), "cname", "名字：%s（改名）" % current_name(), 32)
@@ -632,8 +654,7 @@ func draw_map():
                 var n = npcs[j]
                 var p = n["pos"] - cam
                 if p.x < -200 or p.x > 920 or p.y < -300 or p.y > 1500: continue
-                var tint = Color.from_hsv(fmod(0.02 + j * 0.07, 1.0), 0.18, 1.0)
-                sprite("grandma" if j % 2 == 0 else "elder", p, 132, tint)
+                sprite(npc_sprite(str(n["kind"])), p, 140)
                 nameplate(p + Vector2(0, -150), n["name"], 23)
             "hero":
                 var bob = abs(sin(walk_t)) * 10.0 if hero_moving else sin(t * 2.2) * 2.0
@@ -642,11 +663,11 @@ func draw_map():
                 for j in range(1, party().size()):
                     var idx = mini(j * 22, trail.size() - 1)
                     var fp = (trail[idx] if idx >= 0 else hero_pos + Vector2(-80 * j, 30 * j)) - cam
-                    sprite("hero", fp + Vector2(0, -abs(sin(walk_t - j)) * 7.0 if hero_moving else 0), 118, Color.from_hsv(fmod(0.55 + j * 0.16, 1.0), 0.45, 1.0), hero_dir < 0)
+                    sprite(member_sprite(party()[j]), fp + Vector2(0, -abs(sin(walk_t - j)) * 7.0 if hero_moving else 0), 122, Color.WHITE, hero_dir < 0)
                 var yidx = mini(13, trail.size() - 1)
                 var yp = (trail[yidx] if yidx >= 0 else hero_pos + Vector2(76, 18)) - cam
                 sprite("yaya", yp + Vector2(52, 14 - (abs(sin(walk_t * 1.4)) * 9.0 if hero_moving else 0)), 96, Color.WHITE, hero_dir < 0)
-                sprite("hero", hp + Vector2(0, -bob), 148, Color.WHITE, hero_dir < 0)
+                sprite(member_sprite(party()[0]), hp + Vector2(0, -bob), 152, Color.WHITE, hero_dir < 0)
                 nameplate(hp + Vector2(0, -176 - bob), "%s Lv%d" % [party()[0]["name"], int(party()[0]["lv"])], 24)
     # 頂欄
     panel(Rect2(16, 16, 688, 108), Color(0.07, 0.12, 0.24, 0.92), GOLD, 20)
@@ -855,9 +876,10 @@ func draw_party():
     for m in party():
         var s = member_stats(m)
         panel(Rect2(56, y, 608, 138), Color(0.12, 0.18, 0.36, 0.95), GOLD, 20)
-        label("%s  %s Lv%d" % [m["name"], D["CLS"][m["cls"]]["n"], int(m["lv"])], Vector2(82, y + 44), 34, Color(1, 0.9, 0.55))
-        label("HP %d/%d  MP %d/%d  攻%d 防%d 魔%d 速%d" % [int(m["hp"]), s["maxhp"], int(m["mp"]), s["maxmp"], s["atk"], s["def"], s["mag"], s["spd"]], Vector2(82, y + 88), 28, CREAM)
-        label("經驗 %d/%d" % [int(m["exp"]), exp_next(int(m["lv"]))], Vector2(82, y + 124), 26, CREAM)
+        sprite(member_sprite(m), Vector2(128, y + 132), 126)
+        label("%s  %s Lv%d" % [m["name"], D["CLS"][m["cls"]]["n"], int(m["lv"])], Vector2(205, y + 44), 34, Color(1, 0.9, 0.55))
+        label("HP %d/%d  MP %d/%d  攻%d 防%d 魔%d 速%d" % [int(m["hp"]), s["maxhp"], int(m["mp"]), s["maxmp"], s["atk"], s["def"], s["mag"], s["spd"]], Vector2(205, y + 88), 28, CREAM)
+        label("經驗 %d/%d" % [int(m["exp"]), exp_next(int(m["lv"]))], Vector2(205, y + 124), 26, CREAM)
         y += 152
     wrap_label("芽芽（胡麻柴・小毛妹）\n戰鬥中會隨機咬怪、擋招、找金幣；羈絆越高幫忙越勤。", Vector2(66, y + 36), 29, CREAM, 588, 3)
 
@@ -873,7 +895,7 @@ func draw_travel():
         add_btn(r, "travel_%d" % i, txt, 25, Color(1, 0.9, 0.6) if i == stage() else (CREAM if unlocked else Color(0.55, 0.55, 0.58)))
 
 func draw_help():
-    var txt = "目標：環島17站（屏東→台東），每站收集3種材料、打倒頭目，最後在台東三仙台挑戰魔王撒旦諾斯。\n\n・移動：左下搖桿，地圖很大鏡頭會跟著你（右上小地圖看位置）；建築/樹/池塘不能穿，靠近地標/NPC/頭目按「互動」\n・地標：認識在地知識＋獎勵；NPC：聊天、地理老師考題、反詐騙大使（165）、也有詐騙犯要小心！\n・戰鬥：攻擊/技能/道具/笑話考題；答對暴擊，連對5題得珍寶裝備\n・芽芽：隨機咬怪、擋招、找金幣\n・城鎮：旅館休息、商店、裝備、招募夥伴、存檔、環島移動\n・全滅：扣10%金幣回城鎮休息\n\n一聽、二掛、三查證，詐騙查證打165！"
+    var txt = "目標：環島17站（屏東→台東），每站收集3種材料、打倒頭目，最後在台東三仙台挑戰魔王撒旦諾斯。\n\n・移動：左下搖桿，地圖很大鏡頭會跟著你（右上小地圖看位置）；建築/樹/池塘不能穿，靠近地標/NPC/頭目按「互動」\n・地標：認識在地知識＋獎勵；NPC：聊天、地理老師考題、反詐騙大使（165）、也有詐騙犯要小心！\n・戰鬥：攻擊/技能/道具/笑話考題；答對暴擊，連對5題得珍寶裝備\n・芽芽：隨機咬怪、擋招、找金幣\n・城鎮：旅館休息、商店、裝備、招募夥伴、存檔、環島移動\n・全滅：扣10%金幣回城鎮休息\n\n一聽、二掛、三查證，詐騙查證打165！\n\n音樂：Life of Riley／Carefree／Exhilarate／Five Armies — Kevin MacLeod (incompetech.com)，CC BY 4.0\n音效：Kenney RPG／Digital／UI Audio，CC0"
     wrap_label(txt, Vector2(66, 240), 30, CREAM, 588, 24)
 
 # ---------- 怪物繪製（依原版 art 形狀/配色） ----------
@@ -923,6 +945,40 @@ func monster_face(center: Vector2, w: float, height: float, dy := 0.0, angry := 
     draw_colored_polygon(fang, Color.WHITE)
 
 func draw_monster(name: String, shape: String, cols, feet: Vector2, height: float, boss := false, flash := false, elite := false):
+    # 精緻水彩精靈優先（平面幾何繪製只作未知形狀備援）
+    var smap = {"fish": "fish", "flyfish": "fish", "shrimp": "shrimp", "onion": "onion", "bowl": "bowl",
+        "bun": "bun", "ball": "bun", "cup": "cup", "fruit": "fruit", "sugarapple": "fruit", "bean": "fruit",
+        "sheep": "sheep", "monkey": "monkey", "lantern": "lantern", "balloon": "lantern", "zombie": "zombie",
+        "tower": "tower", "turtle": "turtle", "REdragon": "dragon", "REtbird": "dragon", "demon": "demon",
+        "trotter": "trotter", "wind": "wind", "cloud": "wind", "box": "box", "disc": "disc", "bullet": "disc",
+        "sausage": "sausage", "lion": "lion", "tree": "tree", "bigtree": "tree", "train": "train",
+        "jar": "jar", "puppet": "puppet", "chip": "chip", "plane": "plane", "gull": "plane",
+        "tetra": "tetra", "umbrella": "umbrella", "duck": "duck", "rock": "rock", "REgolem": "rock",
+        "egg": "bun", "leek": "onion"}
+    var mkey = smap.get(shape, "")
+    if name.contains("火雞肉飯"):
+        mkey = "turkeyrice"
+    elif name.contains("撒旦諾斯"):
+        mkey = "demon"
+    if mkey != "" and tex.has("mon_" + mkey):
+        var cc = feet + Vector2(0, -height * 0.48)
+        draw_ellipse(feet + Vector2(0, -4), Vector2(height * 0.4, 13), Color(0, 0, 0, 0.3))
+        if boss:
+            draw_arc(cc, height * 0.66, t * 1.6, t * 1.6 + PI * 1.5, 44, Color(0.75, 0.4, 1, 0.55), 9)
+            draw_arc(cc, height * 0.75, -t * 1.2, -t * 1.2 + PI, 44, Color(1, 0.8, 0.3, 0.45), 6)
+        if elite:
+            draw_arc(cc, height * 0.6, 0, TAU, 44, Color(1, 0.82, 0.25, 0.8), 6)
+        var mtint = Color(1, 0.45, 0.45) if flash else Color.WHITE
+        if shape in ["cloud", "gull"]:
+            mtint = Color(0.82, 0.85, 0.95) if not flash else mtint
+        elif shape in ["sugarapple", "leek"]:
+            mtint = Color(0.75, 1, 0.7) if not flash else mtint
+        elif shape == "REtbird":
+            mtint = Color(1, 0.72, 0.45) if not flash else mtint
+        elif shape == "balloon":
+            mtint = Color(1, 0.75, 0.85) if not flash else mtint
+        sprite("mon_" + mkey, feet, height, mtint)
+        return
     if shape == "" or shape == "ball" and name.contains("史萊姆"):
         shape = "slime"
     var pal = monster_palette(shape, cols, name)
@@ -1484,10 +1540,10 @@ func draw_battle():
     for idx in range(members.size()):
         var m = members[idx]
         var feet = Vector2(92 + idx * 104, 958)
-        var tint = Color.WHITE if idx == 0 else Color.from_hsv(fmod(0.55 + idx * 0.16, 1.0), 0.45, 1.0)
+        var tint = Color.WHITE
         if int(m["hp"]) <= 0:
             tint = Color(0.45, 0.45, 0.5, 0.75)
-        sprite("hero", feet, 168, tint)
+        sprite(member_sprite(m), feet, 172, tint)
         var s = member_stats(m)
         nameplate(feet + Vector2(0, -186), "%s Lv%d" % [m["name"], int(m["lv"])], 20)
         hpbar(feet + Vector2(-46, 8), int(m["hp"]), s["maxhp"], Color(0.35, 0.88, 0.45), 92)
@@ -2457,7 +2513,14 @@ func qc():
     state = "map"
     # 模擬打野怪勝利+升級
     party()[0]["lv"] = 8
+    G["gender"] = "f"
+    party()[0]["cls"] = "hero"
     party().append(new_member("barn", "巴恩", "knight", "earth", 8))
+    party().append(new_member("lina", "莉娜", "mage", "fire", 8))
+    party().append(new_member("shadow", "阿影", "thief", "dark", 8))
+    party().append(new_member("yun", "小芸", "priest", "water", 8))
+    print("QC sprites hero=", member_sprite(party()[0]), " barn=", member_sprite(party()[1]), " lina=", member_sprite(party()[2]), " shadow=", member_sprite(party()[3]), " yun=", member_sprite(party()[4]))
+    print("QC music stream=", $Music.stream, " playing=", $Music.playing, " vol=", $Music.volume_db)
     for m in party():
         var s = member_stats(m)
         m["hp"] = s["maxhp"]
