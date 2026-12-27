@@ -27,7 +27,20 @@ var create_cls := "hero"
 var NAME_POOL := ["勇者", "阿光", "小葵", "阿哲", "小晴", "阿翔", "芽芽的主人", "環島勇者"]
 # 存檔狀態 G
 var G := {}
-var hero_pos := Vector2(360, 880)
+var hero_pos := Vector2(1080, 3350)
+var cam := Vector2.ZERO
+var hero_dir := 1.0
+var hero_moving := false
+var walk_t := 0.0
+var trail: Array = []
+var trans_t := -1.0
+var trans_text := ""
+var trans_to := ""
+var trans_pages: Array = []
+var trans_mid := false
+const WORLD := Vector2(2160, 3840)
+const SPAWN := Vector2(1080, 3350)
+const BOSS_POS := Vector2(1080, 720)
 var joy := Vector2.ZERO
 var joy_active := false
 var step_acc := 0.0
@@ -62,8 +75,8 @@ const NPC_NAMES := {
  "fortune": ["算命仙 吳半仙"], "ring": ["套圈圈老闆 黃包贏"], "invest": ["飆股老師 林保證"],
  "teacher": ["地理老師 林知識"],
 }
-const NPC_POS := [Vector2(140, 560), Vector2(580, 560), Vector2(140, 760), Vector2(580, 760), Vector2(250, 660), Vector2(470, 660), Vector2(360, 540), Vector2(360, 800)]
-const LM_POS := [Vector2(150, 330), Vector2(570, 330), Vector2(150, 960), Vector2(570, 960)]
+const NPC_POS := [Vector2(420, 1250), Vector2(1740, 1250), Vector2(420, 2150), Vector2(1740, 2150), Vector2(760, 1700), Vector2(1420, 1700), Vector2(620, 2900), Vector2(1560, 2900), Vector2(1080, 2400)]
+const LM_POS := [Vector2(380, 760), Vector2(1780, 760), Vector2(380, 3200), Vector2(1780, 3200)]
 
 func _ready():
     randomize()
@@ -180,7 +193,8 @@ func new_game():
         "boss_clear": {}, "lm_done": {}, "npc_done": {}, "quiz_done": {},
         "recruited": {}, "cleared": false,
     }
-    hero_pos = Vector2(360, 880)
+    hero_pos = SPAWN
+    trail = []
     state = "map"
     overlay = ""
     play_music("bgm_town")
@@ -267,11 +281,16 @@ func draw_ellipse(c: Vector2, r: Vector2, col: Color):
         pts.append(c + Vector2(cos(a) * r.x, sin(a) * r.y))
     draw_colored_polygon(pts, col)
 
-func sprite(name: String, feet: Vector2, height: float, mod := Color.WHITE):
+func sprite(name: String, feet: Vector2, height: float, mod := Color.WHITE, flip := false):
     var tx: Texture2D = tex[name]
     var w = height * tx.get_width() / tx.get_height()
     draw_ellipse(feet + Vector2(0, -4), Vector2(w * 0.36, 10), Color(0, 0, 0, 0.28))
-    draw_texture_rect(tx, Rect2(feet.x - w / 2, feet.y - height, w, height), false, mod)
+    if flip:
+        draw_set_transform(feet, 0, Vector2(-1, 1))
+        draw_texture_rect(tx, Rect2(-w / 2, -height, w, height), false, mod)
+        draw_set_transform(Vector2.ZERO, 0, Vector2.ONE)
+    else:
+        draw_texture_rect(tx, Rect2(feet.x - w / 2, feet.y - height, w, height), false, mod)
 
 func nameplate(c: Vector2, txt: String, size := 26):
     var w = font.get_string_size(txt, HORIZONTAL_ALIGNMENT_LEFT, -1, size).x + 36.0
@@ -289,25 +308,108 @@ func add_float(txt: String, pos: Vector2, col: Color):
     floats.append({"text": txt, "pos": pos, "color": col, "t": 0.0})
 
 # ---------- 主迴圈 ----------
+func obstacles() -> Array:
+    var rng := RandomNumberGenerator.new()
+    rng.seed = 12345 + stage() * 997
+    var out := []
+    var kinds := ["house", "tree", "tree", "rock", "pond", "stall", "house", "tree"]
+    var guard := 0
+    while out.size() < 52 and guard < 600:
+        guard += 1
+        var pos := Vector2(rng.randf_range(180, WORLD.x - 180), rng.randf_range(420, WORLD.y - 220))
+        if abs(pos.x - 1080) < 230: continue  # 中央大道留空
+        if abs(pos.y - 1700) < 150 or abs(pos.y - 2600) < 150: continue  # 橫向道路
+        var bad := false
+        for q in [SPAWN, BOSS_POS] + NPC_POS + LM_POS:
+            if pos.distance_to(q) < 330: bad = true
+        for o in out:
+            if pos.distance_to(o["pos"]) < 300: bad = true
+        if bad: continue
+        out.append({"kind": kinds[out.size() % kinds.size()], "pos": pos, "seed": rng.randf()})
+    return out
+
+func collides(pos: Vector2) -> bool:
+    if pos.x < 70 or pos.x > WORLD.x - 70 or pos.y < 330 or pos.y > WORLD.y - 80:
+        return true
+    for o in obstacles():
+        var q: Vector2 = o["pos"]
+        match o["kind"]:
+            "house":
+                if Rect2(q.x - 130, q.y - 95, 260, 125).has_point(pos): return true
+            "stall":
+                if Rect2(q.x - 105, q.y - 70, 210, 95).has_point(pos): return true
+            "pond":
+                var d = (pos - q) / Vector2(185, 95)
+                if d.length() < 1.0: return true
+            "tree":
+                if pos.distance_to(q + Vector2(0, -10)) < 62: return true
+            "rock":
+                if pos.distance_to(q) < 78: return true
+    for q in NPC_POS + LM_POS:
+        if pos.distance_to(q) < 58: return true
+    if pos.distance_to(BOSS_POS) < 95: return true
+    return false
+
+func try_move(delta: Vector2) -> Vector2:
+    var np := hero_pos
+    var cand := Vector2(hero_pos.x + delta.x, hero_pos.y)
+    if not collides(cand): np.x = cand.x
+    cand = Vector2(np.x, hero_pos.y + delta.y)
+    if not collides(cand): np.y = cand.y
+    return np
+
+func begin_transition(to: String, text: String, pages: Array = []):
+    trans_t = 0.0
+    trans_to = to
+    trans_text = text
+    trans_pages = pages
+    trans_mid = false
+    joy = Vector2.ZERO
+    joy_active = false
+
 func _process(d):
     t += d
     enc_cool = max(0, enc_cool - d)
-    if state == "map" and dialog_pages.is_empty() and overlay == "":
+    if trans_t >= 0:
+        trans_t += d
+        if trans_t >= 0.58 and not trans_mid:
+            trans_mid = true
+            state = trans_to
+            if trans_to == "battle":
+                begin_ally_turns()
+            elif trans_to == "map" or trans_to == "ending":
+                play_music("bgm_town")
+                enc_cool = 2.5
+                if not trans_pages.is_empty():
+                    show_dialog(trans_pages)
+        if trans_t >= 1.15:
+            trans_t = -1.0
+            trans_pages = []
+    hero_moving = false
+    if trans_t < 0 and state == "map" and dialog_pages.is_empty() and overlay == "":
         var v = joy
         if Input.is_key_pressed(KEY_LEFT) or Input.is_key_pressed(KEY_A): v.x -= 1
         if Input.is_key_pressed(KEY_RIGHT) or Input.is_key_pressed(KEY_D): v.x += 1
         if Input.is_key_pressed(KEY_UP) or Input.is_key_pressed(KEY_W): v.y -= 1
         if Input.is_key_pressed(KEY_DOWN) or Input.is_key_pressed(KEY_S): v.y += 1
         if v.length() > 0.1:
-            var np = hero_pos + v.normalized() * 300 * d
-            np.x = clamp(np.x, 45, 675)
-            np.y = clamp(np.y, 240, 1040)
-            step_acc += np.distance_to(hero_pos)
-            hero_pos = np
-            if step_acc > 300 and enc_cool <= 0:
-                step_acc = 0
-                if randf() < 0.42:
-                    start_battle(false)
+            if abs(v.x) > 0.15: hero_dir = sign(v.x)
+            var np = try_move(v.normalized() * 345 * d)
+            var moved = np.distance_to(hero_pos)
+            if moved > 0.5:
+                hero_moving = true
+                walk_t += d * 11.0
+                step_acc += moved
+                hero_pos = np
+                if trail.is_empty() or trail[0].distance_to(hero_pos) > 14:
+                    trail.push_front(hero_pos)
+                    if trail.size() > 160: trail.pop_back()
+                if step_acc > 460 and enc_cool <= 0:
+                    step_acc = 0
+                    if randf() < 0.4:
+                        start_battle(false)
+    cam.x = clamp(hero_pos.x - 360, 0, WORLD.x - 720)
+    cam.y = clamp(hero_pos.y - 700, 0, WORLD.y - 1280)
     slash_t = max(0, slash_t - d)
     shake = max(0, shake - d)
     for f in floats:
@@ -324,12 +426,15 @@ func _draw():
         "map": draw_map()
         "battle": draw_battle()
         "ending": draw_ending()
+        "gallery": draw_gallery()
     if overlay != "":
         draw_overlay()
     if not dialog_pages.is_empty():
         draw_dialog()
     for f in floats:
         label(f.text, f.pos, 50, f.color, HORIZONTAL_ALIGNMENT_LEFT, 460, 8)
+    if trans_t >= 0:
+        draw_transition()
 
 func draw_title():
     draw_texture_rect(tex.bg_title, Rect2(0, 0, 720, 1280), false)
@@ -393,17 +498,142 @@ func mats_have(i: int) -> int:
             n += 1
     return n
 
+func draw_prop(o: Dictionary):
+    var p: Vector2 = o["pos"] - cam
+    if p.x < -320 or p.x > 1040 or p.y < -380 or p.y > 1600:
+        return
+    var sd: float = o["seed"]
+    match o["kind"]:
+        "house":
+            draw_ellipse(p + Vector2(0, 6), Vector2(150, 26), Color(0, 0, 0, 0.25))
+            var wall = Color.from_hsv(fmod(0.08 + sd * 0.5, 1.0), 0.28, 0.96)
+            draw_rect(Rect2(p.x - 125, p.y - 150, 250, 150), wall)
+            draw_rect(Rect2(p.x - 125, p.y - 150, 250, 150), Color(0.35, 0.22, 0.12), false, 5)
+            var roof = PackedVector2Array([p + Vector2(-150, -145), p + Vector2(0, -245), p + Vector2(150, -145)])
+            draw_colored_polygon(roof, Color.from_hsv(fmod(0.02 + sd * 0.12, 1.0), 0.72, 0.62))
+            draw_rect(Rect2(p.x - 34, p.y - 92, 68, 92), Color(0.42, 0.26, 0.14))
+            draw_circle(p + Vector2(20, -46), 6, Color(1, 0.85, 0.3))
+            for dx in [-82, 62]:
+                draw_rect(Rect2(p.x + dx, p.y - 122, 52, 52), Color(0.62, 0.85, 0.95))
+                draw_rect(Rect2(p.x + dx, p.y - 122, 52, 52), Color(0.35, 0.22, 0.12), false, 4)
+        "stall":
+            draw_ellipse(p + Vector2(0, 6), Vector2(120, 22), Color(0, 0, 0, 0.25))
+            draw_rect(Rect2(p.x - 100, p.y - 78, 200, 78), Color(0.62, 0.42, 0.24))
+            for i in range(6):
+                var col = Color(0.9, 0.3, 0.25) if i % 2 == 0 else Color(0.98, 0.95, 0.88)
+                var aw = PackedVector2Array([p + Vector2(-118 + i * 40, -118), p + Vector2(-78 + i * 40, -118), p + Vector2(-88 + i * 40, -74), p + Vector2(-128 + i * 40, -74)])
+                draw_colored_polygon(aw, col)
+            for i in range(7):
+                draw_circle(p + Vector2(-78 + i * 26, -88), 13, Color.from_hsv(fmod(0.02 + sd * 0.2 + i * 0.045, 1.0), 0.62, 0.9))
+        "tree":
+            draw_ellipse(p + Vector2(0, 4), Vector2(78, 18), Color(0, 0, 0, 0.25))
+            draw_rect(Rect2(p.x - 15, p.y - 118, 30, 118), Color(0.42, 0.28, 0.16))
+            var g = Color.from_hsv(0.3 + sd * 0.06, 0.62, 0.5)
+            for i in range(42):
+                var lp = p + Vector2(sin(sd * 90 + i * 2.39) * 92, -162 + cos(sd * 71 + i * 1.83) * 78)
+                draw_circle(lp, 24 + (i % 4) * 7, Color.from_hsv(0.29 + (i % 5) * 0.012, 0.58, 0.42 + (i % 4) * 0.09))
+            for i in range(6):
+                draw_circle(p + Vector2(sin(sd * 40 + i * 2.4) * 72, -150 + cos(sd * 31 + i * 1.7) * 58), 9, Color(0.95, 0.45, 0.3))
+        "rock":
+            draw_ellipse(p + Vector2(0, 6), Vector2(92, 20), Color(0, 0, 0, 0.25))
+            var pts = PackedVector2Array([p + Vector2(-88, 0), p + Vector2(-58, -82), p + Vector2(-8, -128), p + Vector2(56, -96), p + Vector2(90, 0)])
+            draw_colored_polygon(pts, Color(0.55, 0.57, 0.6))
+            var pts2 = PackedVector2Array([p + Vector2(-8, -128), p + Vector2(56, -96), p + Vector2(90, 0), p + Vector2(10, 0)])
+            draw_colored_polygon(pts2, Color(0.42, 0.44, 0.48))
+            draw_line(p + Vector2(-40, -70), p + Vector2(-12, -30), Color(0.3, 0.32, 0.35), 5)
+            draw_ellipse(p + Vector2(-30, -108), Vector2(34, 13), Color(0.35, 0.62, 0.32, 0.8))
+        "pond":
+            draw_ellipse(p, Vector2(196, 102), Color(0.55, 0.48, 0.34, 0.85))
+            draw_ellipse(p, Vector2(184, 92), Color(0.22, 0.55, 0.76, 0.88))
+            draw_ellipse(p + Vector2(-30, -16), Vector2(130, 58), Color(0.45, 0.78, 0.92, 0.75))
+            for i in range(5):
+                var rp = p + Vector2(sin(sd * 50 + i * 2.1) * 110, cos(sd * 37 + i * 1.9) * 44)
+                draw_arc(rp, 20 + i * 5, 0.2, PI - 0.2, 20, Color(1, 1, 1, 0.55), 3)
+            for i in range(4):
+                draw_ellipse(p + Vector2(-110 + i * 68, 34 - (i % 2) * 58), Vector2(26, 11), Color(0.3, 0.66, 0.36))
+                draw_circle(p + Vector2(-110 + i * 68, 26 - (i % 2) * 58), 8, Color(0.98, 0.65, 0.8))
+
 func draw_map():
     var i = stage()
     var c = city(i)
     var th = c["th"]
     var bg = tex.get("map_" + th, tex.bg_map)
-    draw_texture_rect(bg, Rect2(0, 0, 720, 1280), false)
+    # 大世界 2160x3840（3x3畫面），背景鏡像平鋪（邊緣連續無接縫），鏡頭跟隨
+    for tx in range(3):
+        for ty in range(3):
+            var rp = Vector2(tx * 720, ty * 1280) - cam
+            if rp.x > 720 or rp.y > 1280 or rp.x < -720 or rp.y < -1280:
+                continue
+            var sx = -1.0 if tx % 2 == 1 else 1.0
+            var sy = -1.0 if ty % 2 == 1 else 1.0
+            draw_set_transform(rp + Vector2(720 if sx < 0 else 0, 1280 if sy < 0 else 0), 0, Vector2(sx, sy))
+            draw_texture_rect(bg, Rect2(0, 0, 720, 1280), false)
+            draw_set_transform(Vector2.ZERO, 0, Vector2.ONE)
     var art = D["CITY_ART"][i]
     var accent = Color.html(art["accent"])
-    draw_rect(Rect2(0, 0, 720, 1280), Color(accent, 0.07))
+    draw_rect(Rect2(0, 0, 720, 1280), Color(accent, 0.06))
+    # 道路（中央大道＋橫向路，幫助辨認可行走區）
+    draw_rect(Rect2(1080 - 125 - cam.x, -cam.y, 250, WORLD.y), Color(0.93, 0.86, 0.68, 0.13))
+    for ry in [1700.0, 2600.0]:
+        draw_rect(Rect2(-cam.x, ry - 88 - cam.y, WORLD.x, 176), Color(0.93, 0.86, 0.68, 0.11))
+    # 依 y 排序繪製（深度感，不能穿牆也看得出來）
+    var items := []
+    for o in obstacles():
+        items.append({"y": o["pos"].y, "kind": "prop", "o": o})
+    for j in range(c["lm"].size()):
+        items.append({"y": LM_POS[j].y, "kind": "lm", "j": j})
+    items.append({"y": BOSS_POS.y, "kind": "boss"})
+    var npcs = npcs_for(i)
+    for j in range(npcs.size()):
+        items.append({"y": npcs[j]["pos"].y, "kind": "npc", "j": j})
+    items.append({"y": hero_pos.y, "kind": "hero"})
+    items.sort_custom(func(a, b): return a["y"] < b["y"])
+    var boss_name = "魔王 撒旦諾斯" if i == 16 else c["boss"][0]
+    var cleared = G.get("boss_clear", {}).has(str(i))
+    for it in items:
+        match it["kind"]:
+            "prop":
+                draw_prop(it["o"])
+            "lm":
+                var j = it["j"]
+                var p = LM_POS[j] - cam
+                if p.x < -220 or p.x > 940 or p.y < -260 or p.y > 1500: continue
+                var done = G.get("lm_done", {}).has("%d_%d" % [i, j])
+                draw_ellipse(p + Vector2(0, 8), Vector2(62, 18), Color(0, 0, 0, 0.28))
+                draw_circle(p + Vector2(0, -52), 52, Color(accent, 0.4 if done else 0.82))
+                draw_arc(p + Vector2(0, -52), 52, 0, TAU, 44, GOLD, 4)
+                draw_rect(Rect2(p.x - 9, p.y - 52, 18, 58), Color(0.45, 0.3, 0.16))
+                label("★" if not done else "✓", p + Vector2(-40, -36), 46, Color.WHITE, HORIZONTAL_ALIGNMENT_CENTER, 80, 5)
+                nameplate(p + Vector2(0, -132), c["lm"][j]["n"], 25)
+            "boss":
+                var bp = BOSS_POS - cam
+                if bp.x > -320 and bp.x < 1040 and bp.y > -420 and bp.y < 1600:
+                    draw_ellipse(bp + Vector2(0, 10), Vector2(150, 30), Color(0.4, 0.05, 0.3, 0.35))
+                    draw_monster(boss_name, c["boss"][1] if c["boss"] else "demon", c["boss"][2] if c["boss"] and c["boss"][2] is Array else ["#3a2a6a", "#1a0b2e"], bp + Vector2(0, 70), 210, true)
+                    nameplate(bp + Vector2(0, -178), ("✓ " if cleared else "頭目 ") + boss_name, 27)
+            "npc":
+                var j = it["j"]
+                var n = npcs[j]
+                var p = n["pos"] - cam
+                if p.x < -200 or p.x > 920 or p.y < -300 or p.y > 1500: continue
+                var tint = Color.from_hsv(fmod(0.02 + j * 0.07, 1.0), 0.18, 1.0)
+                sprite("grandma" if j % 2 == 0 else "elder", p, 132, tint)
+                nameplate(p + Vector2(0, -150), n["name"], 23)
+            "hero":
+                var bob = abs(sin(walk_t)) * 10.0 if hero_moving else sin(t * 2.2) * 2.0
+                var hp = hero_pos - cam
+                # 夥伴與芽芽沿軌跡跟隨
+                for j in range(1, party().size()):
+                    var idx = mini(j * 22, trail.size() - 1)
+                    var fp = (trail[idx] if idx >= 0 else hero_pos + Vector2(-80 * j, 30 * j)) - cam
+                    sprite("hero", fp + Vector2(0, -abs(sin(walk_t - j)) * 7.0 if hero_moving else 0), 118, Color.from_hsv(fmod(0.55 + j * 0.16, 1.0), 0.45, 1.0), hero_dir < 0)
+                var yidx = mini(13, trail.size() - 1)
+                var yp = (trail[yidx] if yidx >= 0 else hero_pos + Vector2(76, 18)) - cam
+                sprite("yaya", yp + Vector2(52, 14 - (abs(sin(walk_t * 1.4)) * 9.0 if hero_moving else 0)), 96, Color.WHITE, hero_dir < 0)
+                sprite("hero", hp + Vector2(0, -bob), 148, Color.WHITE, hero_dir < 0)
+                nameplate(hp + Vector2(0, -176 - bob), "%s Lv%d" % [party()[0]["name"], int(party()[0]["lv"])], 24)
     # 頂欄
-    panel(Rect2(16, 16, 688, 108), Color(0.07, 0.12, 0.24, 0.9), GOLD, 20)
+    panel(Rect2(16, 16, 688, 108), Color(0.07, 0.12, 0.24, 0.92), GOLD, 20)
     label("%s・%s" % [c["n"], c["town"]], Vector2(38, 66), 40, Color(1, 0.9, 0.55))
     var hero = party()[0]
     var hs = member_stats(hero)
@@ -411,35 +641,17 @@ func draw_map():
     label("%d G" % int(G["gold"]), Vector2(500, 66), 32, Color(1, 0.9, 0.55), HORIZONTAL_ALIGNMENT_RIGHT, 180)
     label("材料 %d/3" % mats_have(i), Vector2(500, 108), 27, CREAM, HORIZONTAL_ALIGNMENT_RIGHT, 180)
     label(art["land"], Vector2(0, 158), 27, Color.WHITE, HORIZONTAL_ALIGNMENT_CENTER, 720, 5)
-    # 地標
+    # 小地圖
+    var mm = Rect2(588, 176, 112, 200)
+    panel(mm, Color(0.05, 0.09, 0.18, 0.78), Color(GOLD, 0.8), 14)
+    var sc = Vector2(mm.size.x / WORLD.x, mm.size.y / WORLD.y)
     for j in range(c["lm"].size()):
-        var lm = c["lm"][j]
-        var p = LM_POS[j]
-        var done = G.get("lm_done", {}).has("%d_%d" % [i, j])
-        draw_circle(p, 34, Color(accent, 0.35 if done else 0.75))
-        draw_arc(p, 34, 0, TAU, 40, GOLD, 3)
-        label("★" if not done else "✓", p + Vector2(-40, 13), 36, Color.WHITE, HORIZONTAL_ALIGNMENT_CENTER, 80, 4)
-        nameplate(p + Vector2(0, -52), lm["n"], 24)
-    # 頭目
-    var boss_name = "魔王 撒旦諾斯" if i == 16 else c["boss"][0]
-    var cleared = G.get("boss_clear", {}).has(str(i))
-    var bp = Vector2(360, 300)
-    draw_monster(boss_name, c["boss"][1] if c["boss"] else "demon", c["boss"][2] if c["boss"] and c["boss"][2] is Array else ["#3a2a6a", "#1a0b2e"], bp + Vector2(0, 60), 120, true)
-    nameplate(bp + Vector2(0, -78), ("✓ " if cleared else "頭目 ") + boss_name, 25)
-    # NPC
-    var npcs = npcs_for(i)
-    for j in range(npcs.size()):
-        var n = npcs[j]
-        var tint = Color.from_hsv(fmod(0.02 + j * 0.07, 1.0), 0.18, 1.0)
-        sprite("grandma" if j % 2 == 0 else "elder", n["pos"], 112, tint)
-        nameplate(n["pos"] + Vector2(0, -126), n["name"], 22)
-    # 夥伴跟隨
-    for j in range(1, party().size()):
-        var off = Vector2(-70 * j, 26 * j)
-        sprite("hero", hero_pos + off, 104, Color.from_hsv(fmod(0.55 + j * 0.16, 1.0), 0.45, 1.0))
-    sprite("yaya", hero_pos + Vector2(66, 16), 88)
-    sprite("hero", hero_pos, 134)
-    nameplate(hero_pos + Vector2(0, -150), "%s Lv%d" % [hero["name"], int(hero["lv"])], 23)
+        draw_circle(mm.position + LM_POS[j] * sc, 5, Color(1, 0.85, 0.3))
+    for n in npcs:
+        draw_circle(mm.position + n["pos"] * sc, 4, Color(0.55, 0.9, 1))
+    draw_circle(mm.position + BOSS_POS * sc, 7, Color(0.95, 0.3, 0.35))
+    draw_circle(mm.position + hero_pos * sc, 6, Color.WHITE)
+    draw_arc(mm.position + hero_pos * sc, 9, 0, TAU, 24, Color(0.2, 0.9, 0.4), 3)
     # 控制
     draw_circle(Vector2(118, 1145), 74, Color(0.05, 0.1, 0.2, 0.45))
     draw_arc(Vector2(118, 1145), 74, 0, TAU, 48, Color(1, 1, 1, 0.55), 3)
@@ -447,6 +659,52 @@ func draw_map():
     add_btn(Rect2(452, 1078, 128, 92), "interact", "互動", 36, Color(0.85, 0.42, 0.16, 0.96), Color.WHITE)
     add_btn(Rect2(592, 1078, 112, 92), "town", "城鎮", 36)
     add_btn(Rect2(452, 1182, 252, 76), "wild", "野外戰鬥", 32)
+
+func draw_transition():
+    var p = clamp(trans_t / 1.15, 0.0, 1.0)
+    var cover = sin(p * PI)  # 中間最濃
+    # 旋渦
+    var center = Vector2(360, 600)
+    for k in range(5):
+        var r = 90.0 + k * 95.0 + cover * 130.0
+        var a0 = t * (5.0 + k) + k * 1.3
+        draw_arc(center, r, a0, a0 + PI * 1.25, 48, Color(0.1, 0.12, 0.35, 0.55 * cover), 34)
+        draw_arc(center, r * 0.82, -a0, -a0 + PI, 40, Color(0.95, 0.75, 0.3, 0.5 * cover), 10)
+    draw_rect(Rect2(0, 0, 720, 1280), Color(0.03, 0.04, 0.12, 0.78 * cover))
+    # 閃爍（進戰鬥前）
+    if trans_to == "battle" and p < 0.5 and int(trans_t * 14) % 2 == 0:
+        draw_rect(Rect2(0, 0, 720, 1280), Color(1, 1, 1, 0.16))
+    # 中點白閃
+    var flash = max(0.0, 1.0 - abs(p - 0.5) * 9.0)
+    if flash > 0:
+        draw_rect(Rect2(0, 0, 720, 1280), Color(1, 1, 1, flash * 0.85))
+    # 敵人剪影/登場（戰鬥轉場）
+    if trans_to == "battle" and not enemies.is_empty():
+        var e = enemies[0]
+        var a = enemy_art(e)
+        var eh = 300.0 * clamp(cover * 1.4, 0.0, 1.0)
+        if eh > 30:
+            draw_monster(e["name"], a[0], a[1], Vector2(360, 560), eh, e.get("boss", false), false, e.get("elite", false))
+    # 橫幅
+    var slide = clamp(1.0 - abs(p - 0.5) * 2.6, 0.0, 1.0)
+    var bw = 720.0 * slide
+    if bw > 40:
+        panel(Rect2(360 - bw / 2, 640, bw, 104), Color(0.07, 0.11, 0.26, 0.96), GOLD, 8)
+        label(trans_text, Vector2(360 - bw / 2, 708), 44, Color(1, 0.92, 0.6), HORIZONTAL_ALIGNMENT_CENTER, bw, 5)
+
+func draw_gallery():
+    draw_rect(Rect2(0, 0, 720, 1280), Color(0.08, 0.12, 0.22))
+    label("怪物造型抽查（各站特色）", Vector2(0, 64), 38, Color(1, 0.9, 0.55), HORIZONTAL_ALIGNMENT_CENTER, 720, 4)
+    var picks = ["m0_0", "m0_1", "m1_0", "m2_3", "m4_2", "m5_0", "m6_1", "m7_0", "m9_3", "m11_2", "m12_3", "b2", "b7", "b12", "b14", "demon"]
+    for idx in range(picks.size()):
+        var e = make_enemy(picks[idx])
+        var col = idx % 4
+        var row = idx / 4
+        var feet = Vector2(95 + col * 178, 330 + row * 268)
+        var a = enemy_art(e)
+        draw_monster(e["name"], a[0], a[1], feet, 168, e.get("boss", false), false, e.get("elite", false))
+        label(e["name"], feet + Vector2(-88, 34), 21, CREAM, HORIZONTAL_ALIGNMENT_CENTER, 176, 3)
+
 
 func draw_dialog():
     panel(Rect2(28, 820, 664, 300), NAVY, GOLD, 24)
@@ -597,7 +855,7 @@ func draw_travel():
         add_btn(r, "travel_%d" % i, txt, 25, Color(1, 0.9, 0.6) if i == stage() else (CREAM if unlocked else Color(0.55, 0.55, 0.58)))
 
 func draw_help():
-    var txt = "目標：環島17站（屏東→台東），每站收集3種材料、打倒頭目，最後在台東三仙台挑戰魔王撒旦諾斯。\n\n・移動：左下搖桿；靠近地標/NPC/頭目按「互動」\n・地標：認識在地知識＋獎勵；NPC：聊天、地理老師考題、反詐騙大使（165）、也有詐騙犯要小心！\n・戰鬥：攻擊/技能/道具/笑話考題；答對暴擊，連對5題得珍寶裝備\n・芽芽：隨機咬怪、擋招、找金幣\n・城鎮：旅館休息、商店、裝備、招募夥伴、存檔、環島移動\n・全滅：扣10%金幣回城鎮休息\n\n一聽、二掛、三查證，詐騙查證打165！"
+    var txt = "目標：環島17站（屏東→台東），每站收集3種材料、打倒頭目，最後在台東三仙台挑戰魔王撒旦諾斯。\n\n・移動：左下搖桿，地圖很大鏡頭會跟著你（右上小地圖看位置）；建築/樹/池塘不能穿，靠近地標/NPC/頭目按「互動」\n・地標：認識在地知識＋獎勵；NPC：聊天、地理老師考題、反詐騙大使（165）、也有詐騙犯要小心！\n・戰鬥：攻擊/技能/道具/笑話考題；答對暴擊，連對5題得珍寶裝備\n・芽芽：隨機咬怪、擋招、找金幣\n・城鎮：旅館休息、商店、裝備、招募夥伴、存檔、環島移動\n・全滅：扣10%金幣回城鎮休息\n\n一聽、二掛、三查證，詐騙查證打165！"
     wrap_label(txt, Vector2(66, 240), 30, CREAM, 588, 24)
 
 # ---------- 怪物繪製（依原版 art 形狀/配色） ----------
@@ -606,78 +864,563 @@ func col_of(v, fallback: String) -> Color:
         return Color.html(v)
     return Color.html(fallback)
 
-func draw_monster(name: String, shape: String, cols, feet: Vector2, height: float, boss := false, flash := false):
-    var c1 = Color(0.85, 0.6, 0.8)
-    var c2 = Color(0.55, 0.35, 0.65)
-    if cols is Array and cols.size() > 0:
-        c1 = col_of(cols[0], "#d8a8e8")
-        if cols.size() > 1:
-            c2 = col_of(cols[1], "#9a5aa8")
-    if flash:
-        c1 = Color(1, 0.45, 0.45)
-    var w = height * 0.92
-    var center = feet + Vector2(0, -height * 0.48)
-    draw_ellipse(feet + Vector2(0, -4), Vector2(w * 0.38, 12), Color(0, 0, 0, 0.3))
-    # 附屬物（依形狀）
-    match shape:
-        "tree", "bigtree":
-            draw_rect(Rect2(center.x - 12, center.y + height * 0.18, 24, height * 0.3), Color(0.45, 0.3, 0.18))
-            for off in [Vector2(-w * 0.3, -height * 0.28), Vector2(w * 0.3, -height * 0.28), Vector2(0, -height * 0.44)]:
-                draw_circle(center + off, w * 0.3, c2)
-        "cloud", "wind":
-            for off in [Vector2(-w * 0.32, -height * 0.1), Vector2(w * 0.32, -height * 0.1), Vector2(0, -height * 0.3)]:
-                draw_circle(center + off, w * 0.3, Color(c1, 0.9))
-        "fish", "flyfish", "shrimp", "duck", "gull":
-            var tail = PackedVector2Array([center + Vector2(w * 0.42, 0), center + Vector2(w * 0.72, -height * 0.26), center + Vector2(w * 0.72, height * 0.26)])
-            draw_colored_polygon(tail, c2)
-            draw_circle(center + Vector2(-w * 0.1, -height * 0.42), w * 0.16, c2)
-        "cup", "jar", "bowl":
-            draw_line(center + Vector2(w * 0.18, -height * 0.42), center + Vector2(w * 0.42, -height * 0.72), Color(0.9, 0.25, 0.35), 13)
-        "train", "plane", "chip", "box", "tower":
-            draw_rect(Rect2(center.x - w * 0.46, center.y - height * 0.52, w * 0.92, height * 0.95), c2)
-        "lantern", "balloon":
-            draw_line(center + Vector2(0, -height * 0.5), center + Vector2(0, -height * 0.78), Color(0.3, 0.2, 0.1), 5)
-            draw_circle(center + Vector2(0, -height * 0.82), 10, Color(1, 0.85, 0.3))
-        "onion", "leek", "fruit", "sugarapple":
-            for dx in [-0.18, 0.0, 0.18]:
-                draw_line(center + Vector2(w * dx, -height * 0.42), center + Vector2(w * dx * 1.8, -height * 0.78), Color(0.25, 0.7, 0.3), 11)
-        "monkey", "sheep", "turtle", "lion", "zombie":
-            draw_circle(center + Vector2(-w * 0.44, -height * 0.3), w * 0.16, c2)
-            draw_circle(center + Vector2(w * 0.44, -height * 0.3), w * 0.16, c2)
-        _:
-            # 小角
-            for sx in [-1, 1]:
-                var horn = PackedVector2Array([center + Vector2(sx * w * 0.28, -height * 0.4), center + Vector2(sx * w * 0.46, -height * 0.72), center + Vector2(sx * w * 0.1, -height * 0.46)])
-                draw_colored_polygon(horn, c2)
-    # 身體
-    draw_ellipse(center, Vector2(w * 0.5, height * 0.5), c1)
-    draw_ellipse(center + Vector2(0, height * 0.16), Vector2(w * 0.34, height * 0.3), Color(1, 1, 1, 0.35))
-    # 手腳
-    draw_circle(center + Vector2(-w * 0.52, height * 0.08), w * 0.13, c1)
-    draw_circle(center + Vector2(w * 0.52, height * 0.08), w * 0.13, c1)
-    draw_ellipse(feet + Vector2(-w * 0.22, -8), Vector2(w * 0.16, 12), c2)
-    draw_ellipse(feet + Vector2(w * 0.22, -8), Vector2(w * 0.16, 12), c2)
-    # 臉：兇眼＋腮紅＋小牙
-    var ey = center.y - height * 0.08
+func monster_palette(shape: String, cols, name: String) -> Array:
+    var defs = {
+        "fish": ["#4a7ab8", "#24406e"], "flyfish": ["#5ab8d8", "#2a6a9a"], "shrimp": ["#ff8a5a", "#c84a2a"],
+        "duck": ["#c8a878", "#7a5a34"], "gull": ["#f2f4f6", "#9ab4c4"], "trotter": ["#a85a34", "#6e3418"],
+        "wind": ["#bfe8f2", "#6ab8cc"], "cloud": ["#8a8aa2", "#4a4a62"], "onion": ["#e8c8f0", "#a86ab8"],
+        "leek": ["#eef4e2", "#4a9a3a"], "sugarapple": ["#7ab84a", "#3f7024"], "fruit": ["#e85a6a", "#9a2a3a"],
+        "box": ["#e8743a", "#9a4a1a"], "chip": ["#2a8a6a", "#14503c"], "tower": ["#6ac0a8", "#2a6a5a"],
+        "train": ["#4a4a55", "#1c1c22"], "plane": ["#eef2f8", "#c83a4a"], "tetra": ["#b8bcc2", "#787c84"],
+        "bullet": ["#d8a83a", "#8a5f14"], "cup": ["#f0d0a8", "#a8703a"], "jar": ["#7a4a2a", "#40240f"],
+        "bowl": ["#f4f0e8", "#c83a3a"], "bun": ["#f6e8d2", "#c8a878"], "ball": ["#e8d8f4", "#9a7ab8"],
+        "disc": ["#e8b85a", "#a8741f"], "egg": ["#8a5a34", "#54340f"], "bean": ["#d8b878", "#9a7434"],
+        "sausage": ["#c85a3a", "#7a2f16"], "puppet": ["#e8c8a8", "#8a2a3a"], "lion": ["#e8b84a", "#a8601a"],
+        "monkey": ["#a87848", "#64401f"], "sheep": ["#f6f2ea", "#b8a88e"], "zombie": ["#8ab87a", "#4a6a3a"],
+        "tree": ["#4a9a4a", "#24501f"], "bigtree": ["#3f8a3f", "#1c4218"], "rock": ["#9a9aa2", "#5a5a64"],
+        "lantern": ["#f0a83a", "#c85a14"], "balloon": ["#e85a7a", "#9a2a4a"], "umbrella": ["#e84a4a", "#8a1f1f"],
+        "demon": ["#5a3a8a", "#1a0b2e"], "REdragon": ["#3a9a7a", "#17503c"], "REtbird": ["#f08a2a", "#b83a14"],
+        "REgolem": ["#8a8a92", "#4a4a52"], "turtle": ["#5a8a4a", "#2a4a2a"],
+    }
+    var d = defs.get(shape, ["#c89ae0", "#8a5aa8"])
+    var c1 = col_of(cols[0], d[0]) if cols is Array and cols.size() > 0 else Color.html(d[0])
+    var c2 = col_of(cols[1], d[1]) if cols is Array and cols.size() > 1 else Color.html(d[1])
+    # 同形狀不同怪：依名字微調色相，避免長一樣
+    var h = float(abs(hash(name)) % 100) / 100.0
+    c1 = c1.lerp(Color.from_hsv(h, 0.45, 0.92), 0.14)
+    return [c1, c2]
+
+func monster_face(center: Vector2, w: float, height: float, dy := 0.0, angry := true):
+    var ey = center.y - height * 0.08 + dy
     for sx in [-1, 1]:
         var ex = center.x + sx * w * 0.19
         draw_circle(Vector2(ex, ey), w * 0.105, Color.WHITE)
         draw_circle(Vector2(ex, ey + 3), w * 0.052, Color(0.12, 0.1, 0.1))
-        draw_line(Vector2(ex - sx * w * 0.11, ey - height * 0.13), Vector2(ex + sx * w * 0.11, ey - height * 0.045), Color(0.2, 0.14, 0.1), 7)
-        draw_ellipse(Vector2(center.x + sx * w * 0.34, center.y + height * 0.08), Vector2(w * 0.11, height * 0.05), Color(1, 0.55, 0.6, 0.55))
-    draw_arc(center + Vector2(0, height * 0.13), w * 0.13, PI * 1.08, PI * 1.92, 24, Color(0.35, 0.16, 0.14), 6)
-    var fang = PackedVector2Array([center + Vector2(-w * 0.07, height * 0.1), center + Vector2(-w * 0.02, height * 0.1), center + Vector2(-w * 0.045, height * 0.19)])
+        draw_circle(Vector2(ex + 3, ey - 3), w * 0.02, Color.WHITE)
+        if angry:
+            draw_line(Vector2(ex - sx * w * 0.11, ey - height * 0.13), Vector2(ex + sx * w * 0.11, ey - height * 0.045), Color(0.2, 0.14, 0.1), 7)
+        draw_ellipse(Vector2(center.x + sx * w * 0.34, center.y + height * 0.08 + dy), Vector2(w * 0.11, height * 0.05), Color(1, 0.55, 0.6, 0.5))
+    draw_arc(center + Vector2(0, height * 0.14 + dy), w * 0.13, PI * 1.08, PI * 1.92, 24, Color(0.35, 0.16, 0.14), 6)
+    var fang = PackedVector2Array([center + Vector2(-w * 0.07, height * 0.11 + dy), center + Vector2(-w * 0.02, height * 0.11 + dy), center + Vector2(-w * 0.045, height * 0.2 + dy)])
     draw_colored_polygon(fang, Color.WHITE)
+
+func draw_monster(name: String, shape: String, cols, feet: Vector2, height: float, boss := false, flash := false, elite := false):
+    if shape == "" or shape == "ball" and name.contains("史萊姆"):
+        shape = "slime"
+    var pal = monster_palette(shape, cols, name)
+    var c1: Color = pal[0]
+    var c2: Color = pal[1]
+    if flash:
+        c1 = Color(1, 0.45, 0.45)
+    var w = height * 0.92
+    var c = feet + Vector2(0, -height * 0.48)
+    draw_ellipse(feet + Vector2(0, -4), Vector2(w * 0.42, 13), Color(0, 0, 0, 0.3))
     if boss:
-        # 王冠
-        var cy = center.y - height * 0.56
+        draw_arc(c, w * 0.72, t * 1.6, t * 1.6 + PI * 1.5, 44, Color(0.75, 0.4, 1, 0.55), 9)
+        draw_arc(c, w * 0.82, -t * 1.2, -t * 1.2 + PI, 44, Color(1, 0.8, 0.3, 0.45), 6)
+    if elite:
+        draw_arc(c, w * 0.66, 0, TAU, 44, Color(1, 0.82, 0.25, 0.8), 6)
+    var feet_drawn := false
+    match shape:
+        "fish", "flyfish":
+            var tail = PackedVector2Array([c + Vector2(w * 0.34, 0), c + Vector2(w * 0.78, -height * 0.34), c + Vector2(w * 0.66, 0), c + Vector2(w * 0.78, height * 0.34)])
+            draw_colored_polygon(tail, c2)
+            if shape == "flyfish":
+                for sx in [-1, 1]:
+                    var wing = PackedVector2Array([c + Vector2(0, -height * 0.2), c + Vector2(sx * w * 0.85, -height * 0.62), c + Vector2(sx * w * 0.5, -height * 0.05)])
+                    draw_colored_polygon(wing, Color(0.75, 0.92, 1, 0.85))
+            draw_ellipse(c, Vector2(w * 0.58, height * 0.4), c1)
+            draw_ellipse(c + Vector2(-w * 0.08, height * 0.14), Vector2(w * 0.42, height * 0.24), Color(1, 1, 1, 0.5))
+            for i in range(4):
+                draw_arc(c + Vector2(-w * 0.3 + i * w * 0.2, 0), height * 0.3, -1.1, 1.1, 20, Color(c2, 0.55), 5)
+            var fin = PackedVector2Array([c + Vector2(-w * 0.05, -height * 0.36), c + Vector2(w * 0.22, -height * 0.62), c + Vector2(w * 0.34, -height * 0.3)])
+            draw_colored_polygon(fin, c2)
+            draw_ellipse(c + Vector2(-w * 0.55, height * 0.08), Vector2(w * 0.1, height * 0.07), Color(0.95, 0.55, 0.6))
+            monster_face(c + Vector2(-w * 0.16, -height * 0.04), w * 0.8, height * 0.85)
+            feet_drawn = true
+        "shrimp":
+            for i in range(6):
+                var a = -2.4 + i * 0.52
+                var seg = c + Vector2(cos(a) * w * 0.42, sin(a) * height * 0.38)
+                draw_circle(seg, w * (0.3 - i * 0.028), c1 if i % 2 == 0 else c1.lightened(0.18))
+                draw_arc(seg, w * (0.3 - i * 0.028), a, a + 2.2, 18, c2, 5)
+            for sx in [-1, 1]:
+                draw_arc(c + Vector2(sx * w * 0.2, -height * 0.42), w * 0.42, -PI * 0.9, -PI * 0.25, 24, c2, 6)
+                draw_line(c + Vector2(sx * w * 0.3, height * 0.3), c + Vector2(sx * w * 0.55, height * 0.52), c2, 7)
+            var fan = PackedVector2Array([c + Vector2(w * 0.4, height * 0.3), c + Vector2(w * 0.82, height * 0.12), c + Vector2(w * 0.78, height * 0.55)])
+            draw_colored_polygon(fan, c2)
+            monster_face(c + Vector2(-w * 0.3, -height * 0.28), w * 0.72, height * 0.8)
+            feet_drawn = true
+        "duck", "gull":
+            if shape == "gull":
+                for sx in [-1, 1]:
+                    var wing = PackedVector2Array([c + Vector2(sx * w * 0.2, -height * 0.1), c + Vector2(sx * w * 0.95, -height * 0.55), c + Vector2(sx * w * 0.72, height * 0.12)])
+                    draw_colored_polygon(wing, Color(c1, 0.95))
+                    draw_line(c + Vector2(sx * w * 0.2, -height * 0.08), c + Vector2(sx * w * 0.9, -height * 0.5), c2, 5)
+            draw_ellipse(c + Vector2(0, height * 0.14), Vector2(w * 0.52, height * 0.36), c1)
+            draw_circle(c + Vector2(-w * 0.34, -height * 0.3), w * 0.3, c1)
+            if shape == "duck":
+                draw_ellipse(c + Vector2(w * 0.12, height * 0.1), Vector2(w * 0.34, height * 0.22), c2)
+                draw_circle(c + Vector2(-w * 0.34, -height * 0.3), w * 0.3, Color(0.25, 0.55, 0.4))
+                draw_arc(c + Vector2(-w * 0.34, -height * 0.18), w * 0.28, 0.3, PI - 0.3, 20, Color.WHITE, 8)
+            var beak = PackedVector2Array([c + Vector2(-w * 0.58, -height * 0.34), c + Vector2(-w * 0.92, -height * 0.24), c + Vector2(-w * 0.56, -height * 0.16)])
+            draw_colored_polygon(beak, Color(0.98, 0.68, 0.18))
+            monster_face(c + Vector2(-w * 0.3, -height * 0.34), w * 0.62, height * 0.7)
+        "trotter":
+            draw_ellipse(c, Vector2(w * 0.52, height * 0.46), c1)
+            draw_ellipse(c + Vector2(0, -height * 0.3), Vector2(w * 0.4, height * 0.2), c1.lightened(0.22))
+            for i in range(3):
+                draw_arc(c + Vector2(0, -height * 0.18 + i * height * 0.2), w * 0.48, 0.25, PI - 0.25, 28, Color(c2, 0.6), 7)
+            draw_rect(Rect2(c.x - 13, c.y - height * 0.78, 26, height * 0.34), Color(0.97, 0.94, 0.86))
+            draw_circle(c + Vector2(-17, -height * 0.8), 19, Color(0.97, 0.94, 0.86))
+            draw_circle(c + Vector2(17, -height * 0.8), 19, Color(0.97, 0.94, 0.86))
+            for dx in [-0.26, 0.0, 0.26]:
+                draw_ellipse(feet + Vector2(w * dx, -10), Vector2(w * 0.13, 15), c2)
+            monster_face(c, w, height)
+            feet_drawn = true
+        "wind", "cloud":
+            if shape == "wind":
+                for k in range(3):
+                    var cc = c + Vector2((k - 1) * w * 0.3, (k % 2) * height * 0.16 - height * 0.1)
+                    for i in range(3):
+                        draw_arc(cc, w * (0.34 - i * 0.09), t * 2.0 + i * 2.1, t * 2.0 + i * 2.1 + PI * 1.45, 32, Color(c1, 0.9 - i * 0.18), 15 - i * 3)
+                draw_ellipse(c + Vector2(0, height * 0.28), Vector2(w * 0.5, height * 0.2), Color(c1, 0.65))
+            else:
+                for off in [Vector2(-w * 0.36, height * 0.08), Vector2(w * 0.36, height * 0.08), Vector2(0, -height * 0.22), Vector2(-w * 0.18, -height * 0.05), Vector2(w * 0.2, -height * 0.05)]:
+                    draw_circle(c + off, w * 0.34, c1)
+                draw_rect(Rect2(c.x - w * 0.52, c.y, w * 1.04, height * 0.24), c1)
+                for i in range(5):
+                    var rx = c.x - w * 0.42 + i * w * 0.21
+                    draw_line(Vector2(rx, c.y + height * 0.34), Vector2(rx - 14, c.y + height * 0.58), Color(0.45, 0.75, 1, 0.9), 6)
+                var bolt = PackedVector2Array([c + Vector2(w * 0.08, height * 0.3), c + Vector2(-w * 0.12, height * 0.62), c + Vector2(w * 0.04, height * 0.62), c + Vector2(-w * 0.1, height * 0.92), c + Vector2(w * 0.3, height * 0.52), c + Vector2(w * 0.14, height * 0.52)])
+                draw_colored_polygon(bolt, Color(1, 0.88, 0.3))
+            monster_face(c, w, height)
+            feet_drawn = true
+        "onion", "leek", "sugarapple", "fruit":
+            if shape == "leek":
+                for dx in [-0.3, -0.12, 0.08, 0.28]:
+                    var leaf = PackedVector2Array([c + Vector2(w * dx, -height * 0.28), c + Vector2(w * dx * 2.0, -height * 0.92), c + Vector2(w * (dx + 0.14), -height * 0.24)])
+                    draw_colored_polygon(leaf, Color(0.3, 0.72, 0.32))
+                var body = PackedVector2Array([c + Vector2(-w * 0.34, -height * 0.3), c + Vector2(w * 0.34, -height * 0.3), c + Vector2(w * 0.42, height * 0.48), c + Vector2(-w * 0.42, height * 0.48)])
+                draw_colored_polygon(body, c1)
+                for i in range(4):
+                    draw_line(c + Vector2(-w * 0.3 + i * w * 0.2, -height * 0.26), c + Vector2(-w * 0.34 + i * w * 0.22, height * 0.44), Color(c2, 0.4), 5)
+            elif shape == "sugarapple":
+                for row in range(5):
+                    for col in range(5 - abs(row - 2)):
+                        var pp = c + Vector2((col - (4 - abs(row - 2)) / 2.0) * w * 0.24, -height * 0.36 + row * height * 0.2)
+                        draw_circle(pp, w * 0.17, c1 if (row + col) % 2 == 0 else c1.lightened(0.16))
+                        draw_arc(pp, w * 0.17, 0.4, PI - 0.4, 16, Color(c2, 0.6), 4)
+                draw_line(c + Vector2(0, -height * 0.48), c + Vector2(w * 0.12, -height * 0.72), Color(0.45, 0.3, 0.16), 10)
+                draw_ellipse(c + Vector2(w * 0.3, -height * 0.66), Vector2(w * 0.24, height * 0.09), Color(0.35, 0.72, 0.32))
+            elif shape == "fruit" and name.contains("葡萄"):
+                for row in range(4):
+                    for col in range(4 - row):
+                        draw_circle(c + Vector2((col - (3 - row) / 2.0) * w * 0.3, -height * 0.3 + row * height * 0.24), w * 0.19, Color(0.48, 0.3, 0.72) if (row + col) % 2 == 0 else Color(0.62, 0.42, 0.85))
+                draw_ellipse(c + Vector2(w * 0.26, -height * 0.58), Vector2(w * 0.3, height * 0.11), Color(0.35, 0.72, 0.32))
+                draw_line(c + Vector2(0, -height * 0.44), c + Vector2(w * 0.1, -height * 0.68), Color(0.45, 0.3, 0.16), 9)
+            else:
+                for dx in [-0.2, 0.0, 0.2]:
+                    draw_line(c + Vector2(w * dx, -height * 0.42), c + Vector2(w * dx * 1.9, -height * 0.82), Color(0.28, 0.72, 0.32), 12)
+                draw_ellipse(c, Vector2(w * 0.52, height * 0.5), c1)
+                for i in range(4):
+                    draw_arc(c + Vector2((i - 1.5) * w * 0.16, 0), height * 0.46, -1.25, 1.25, 26, Color(c2, 0.5), 5)
+                    draw_arc(c + Vector2((i - 1.5) * w * 0.16, 0), height * 0.46, PI - 1.25, PI + 1.25, 26, Color(c2, 0.35), 5)
+                if shape == "fruit":
+                    draw_ellipse(c + Vector2(w * 0.28, -height * 0.6), Vector2(w * 0.26, height * 0.1), Color(0.35, 0.72, 0.32))
+                    if name.contains("草莓"):
+                        for i in range(12):
+                            draw_circle(c + Vector2(sin(i * 2.7) * w * 0.36, cos(i * 1.9) * height * 0.34), 5, Color(1, 0.9, 0.75))
+            monster_face(c, w, height)
+        "box", "chip", "tower", "train", "plane", "tetra", "bullet":
+            if shape == "box":
+                draw_rect(Rect2(c.x - w * 0.52, c.y - height * 0.5, w * 1.04, height), c1)
+                draw_rect(Rect2(c.x - w * 0.52, c.y - height * 0.5, w * 1.04, height), c2, false, 7)
+                for i in range(6):
+                    draw_line(c + Vector2(-w * 0.52 + i * w * 0.21, -height * 0.5), c + Vector2(-w * 0.52 + i * w * 0.21, height * 0.5), Color(c2, 0.55), 6)
+                draw_rect(Rect2(c.x - w * 0.3, c.y - height * 0.66, w * 0.6, height * 0.18), c2)
+                if name.contains("便當"):
+                    draw_rect(Rect2(c.x - w * 0.44, c.y - height * 0.58, w * 0.88, height * 0.14), Color(0.95, 0.92, 0.85))
+                    draw_circle(c + Vector2(-w * 0.24, -height * 0.51), 15, Color(0.9, 0.45, 0.3))
+                    draw_circle(c + Vector2(w * 0.16, -height * 0.51), 15, Color(0.4, 0.75, 0.35))
+            elif shape == "chip":
+                for i in range(6):
+                    var px = c.x - w * 0.45 + i * w * 0.18
+                    draw_rect(Rect2(px, c.y - height * 0.68, 12, height * 0.2), Color(0.85, 0.88, 0.9))
+                    draw_rect(Rect2(px, c.y + height * 0.48, 12, height * 0.2), Color(0.85, 0.88, 0.9))
+                draw_rect(Rect2(c.x - w * 0.52, c.y - height * 0.5, w * 1.04, height), c1)
+                draw_rect(Rect2(c.x - w * 0.52, c.y - height * 0.5, w * 1.04, height), Color(0.9, 0.95, 0.92), false, 5)
+                for i in range(5):
+                    var pp = c + Vector2(sin(i * 2.3) * w * 0.36, cos(i * 1.7) * height * 0.36)
+                    draw_line(c, pp, Color(0.75, 0.95, 0.45, 0.85), 4)
+                    draw_circle(pp, 7, Color(0.95, 0.85, 0.3))
+                draw_circle(c, w * 0.2, c2)
+            elif shape == "tower":
+                var pts = PackedVector2Array([c + Vector2(-w * 0.42, height * 0.5), c + Vector2(-w * 0.26, -height * 0.62), c + Vector2(w * 0.26, -height * 0.62), c + Vector2(w * 0.42, height * 0.5)])
+                draw_colored_polygon(pts, c1)
+                for row in range(6):
+                    var yy = -height * 0.48 + row * height * 0.16
+                    var half = lerpf(w * 0.28, w * 0.42, row / 5.0)
+                    draw_line(c + Vector2(-half, yy), c + Vector2(half, yy), c2, 6)
+                    for col in range(3):
+                        draw_rect(Rect2(c.x - half + 12 + col * half * 0.62, c.y + yy + 7, 22, 18), Color(1, 0.92, 0.55, 0.9))
+                draw_line(c + Vector2(0, -height * 0.62), c + Vector2(0, -height * 0.92), c2, 7)
+                draw_circle(c + Vector2(0, -height * 0.94), 10, Color(1, 0.3, 0.3))
+            elif shape == "train":
+                draw_rect(Rect2(c.x - w * 0.62, c.y - height * 0.28, w * 1.1, height * 0.62), c1)
+                draw_rect(Rect2(c.x + w * 0.18, c.y - height * 0.62, w * 0.42, height * 0.96), c2)
+                draw_rect(Rect2(c.x + w * 0.26, c.y - height * 0.52, w * 0.26, height * 0.3), Color(0.7, 0.9, 0.98))
+                draw_rect(Rect2(c.x - w * 0.52, c.y - height * 0.62, w * 0.2, height * 0.36), c2)
+                for i in range(3):
+                    draw_circle(c + Vector2(-w * 0.42 + i * 16, -height * (0.74 + i * 0.1)), 20 + i * 9, Color(1, 1, 1, 0.75))
+                draw_circle(c + Vector2(-w * 0.62, 0), w * 0.2, c2)
+                draw_circle(c + Vector2(-w * 0.62, 0), w * 0.1, Color(1, 0.9, 0.5))
+                for dx in [-0.42, -0.05, 0.38]:
+                    draw_circle(feet + Vector2(w * dx, -16), w * 0.16, Color(0.18, 0.18, 0.2))
+                    draw_circle(feet + Vector2(w * dx, -16), w * 0.07, Color(0.8, 0.82, 0.85))
+                monster_face(c + Vector2(-w * 0.18, -height * 0.05), w * 0.72, height * 0.8)
+                feet_drawn = true
+            elif shape == "plane":
+                for sx in [-1, 1]:
+                    var wing = PackedVector2Array([c + Vector2(sx * w * 0.1, 0), c + Vector2(sx * w * 0.98, height * 0.3), c + Vector2(sx * w * 0.86, height * 0.48), c + Vector2(sx * w * 0.12, height * 0.3)])
+                    draw_colored_polygon(wing, c2)
+                draw_ellipse(c, Vector2(w * 0.34, height * 0.58), c1)
+                draw_ellipse(c + Vector2(0, -height * 0.42), Vector2(w * 0.24, height * 0.22), Color(0.65, 0.88, 0.98))
+                for i in range(4):
+                    draw_circle(c + Vector2(0, -height * 0.12 + i * height * 0.17), 11, Color(0.45, 0.75, 0.95))
+                var tail = PackedVector2Array([c + Vector2(-w * 0.12, height * 0.42), c + Vector2(-w * 0.55, height * 0.72), c + Vector2(w * 0.55, height * 0.72), c + Vector2(w * 0.12, height * 0.42)])
+                draw_colored_polygon(tail, c2)
+                monster_face(c + Vector2(0, -height * 0.18), w * 0.66, height * 0.72)
+                feet_drawn = true
+            elif shape == "tetra":
+                for ang in [-0.5, 0.5, 2.6]:
+                    var leg = PackedVector2Array([c + Vector2(0, -height * 0.2), c + Vector2(cos(ang) * w * 0.72, height * 0.48), c + Vector2(cos(ang) * w * 0.4, height * 0.5)])
+                    draw_colored_polygon(leg, c2)
+                var pts = PackedVector2Array([c + Vector2(-w * 0.5, height * 0.34), c + Vector2(0, -height * 0.58), c + Vector2(w * 0.5, height * 0.34)])
+                draw_colored_polygon(pts, c1)
+                draw_line(c + Vector2(0, -height * 0.58), c + Vector2(0, height * 0.34), c2, 6)
+                monster_face(c + Vector2(0, height * 0.02), w * 0.8, height * 0.8)
+                feet_drawn = true
+            else:  # bullet
+                var pts = PackedVector2Array([c + Vector2(-w * 0.3, height * 0.5), c + Vector2(-w * 0.3, -height * 0.18), c + Vector2(0, -height * 0.72), c + Vector2(w * 0.3, -height * 0.18), c + Vector2(w * 0.3, height * 0.5)])
+                draw_colored_polygon(pts, c1)
+                draw_rect(Rect2(c.x - w * 0.32, c.y + height * 0.34, w * 0.64, height * 0.18), c2)
+                draw_line(c + Vector2(-w * 0.14, -height * 0.3), c + Vector2(-w * 0.14, height * 0.3), Color(1, 1, 1, 0.55), 8)
+                monster_face(c + Vector2(0, height * 0.05), w * 0.66, height * 0.75)
+            if shape in ["box", "chip", "tower"]:
+                monster_face(c, w * 0.92, height * 0.92)
+        "cup", "jar", "bowl", "bun", "ball", "disc", "egg", "bean", "sausage":
+            if shape == "cup":
+                var pts = PackedVector2Array([c + Vector2(-w * 0.46, -height * 0.42), c + Vector2(w * 0.46, -height * 0.42), c + Vector2(w * 0.36, height * 0.5), c + Vector2(-w * 0.36, height * 0.5)])
+                draw_colored_polygon(pts, Color(c1, 0.92))
+                draw_ellipse(c + Vector2(0, -height * 0.42), Vector2(w * 0.46, height * 0.1), Color(0.72, 0.48, 0.28))
+                draw_line(c + Vector2(w * 0.16, -height * 0.44), c + Vector2(w * 0.48, -height * 0.86), Color(0.9, 0.3, 0.4), 17)
+                for i in range(7):
+                    draw_circle(c + Vector2(-w * 0.3 + (i % 4) * w * 0.2, height * (0.3 + (i / 4) * 0.16)), 17, Color(0.2, 0.13, 0.1))
+                draw_rect(Rect2(c.x - w * 0.46, c.y - height * 0.5, w * 0.92, 14), Color(1, 1, 1, 0.65))
+            elif shape == "jar":
+                draw_ellipse(c + Vector2(0, height * 0.08), Vector2(w * 0.52, height * 0.44), c1)
+                draw_rect(Rect2(c.x - w * 0.3, c.y - height * 0.58, w * 0.6, height * 0.24), c2)
+                draw_ellipse(c + Vector2(0, -height * 0.58), Vector2(w * 0.34, height * 0.09), c2.lightened(0.2))
+                draw_rect(Rect2(c.x - w * 0.34, c.y - height * 0.08, w * 0.68, height * 0.34), Color(0.96, 0.9, 0.76))
+                draw_rect(Rect2(c.x - w * 0.34, c.y - height * 0.08, w * 0.68, height * 0.34), Color(0.75, 0.25, 0.2), false, 5)
+                draw_circle(c + Vector2(0, height * 0.09), w * 0.13, Color(0.8, 0.25, 0.2))
+            elif shape == "bowl":
+                for i in range(3):
+                    draw_arc(c + Vector2(-w * 0.26 + i * w * 0.26, -height * 0.52), w * 0.15, PI * 0.9, PI * 1.9, 20, Color(1, 1, 1, 0.75), 7)
+                draw_ellipse(c + Vector2(0, -height * 0.3), Vector2(w * 0.56, height * 0.17), Color(0.98, 0.88, 0.66))
+                for i in range(6):
+                    draw_circle(c + Vector2(sin(i * 2.4) * w * 0.4, -height * 0.32 + cos(i * 1.8) * 12), 15, Color.from_hsv(fmod(i * 0.17, 1.0), 0.6, 0.92))
+                var pts = PackedVector2Array()
+                for i in range(25):
+                    var a = PI * i / 24.0
+                    pts.append(c + Vector2(cos(a) * w * 0.58, -height * 0.28 + sin(a) * height * 0.72))
+                draw_colored_polygon(pts, c1)
+                draw_arc(c + Vector2(0, -height * 0.28), w * 0.58, 0, PI, 32, c2, 8)
+                draw_line(c + Vector2(w * 0.2, -height * 0.4), c + Vector2(w * 0.72, -height * 0.8), Color(0.55, 0.36, 0.18), 8)
+                draw_line(c + Vector2(w * 0.34, -height * 0.38), c + Vector2(w * 0.84, -height * 0.68), Color(0.55, 0.36, 0.18), 8)
+            elif shape == "bun":
+                draw_ellipse(c + Vector2(0, height * 0.34), Vector2(w * 0.62, height * 0.18), Color(0.78, 0.58, 0.34))
+                for i in range(6):
+                    draw_line(c + Vector2(-w * 0.55 + i * w * 0.22, height * 0.24), c + Vector2(-w * 0.55 + i * w * 0.22, height * 0.46), Color(0.55, 0.38, 0.2), 5)
+                draw_ellipse(c, Vector2(w * 0.54, height * 0.46), c1)
+                for i in range(8):
+                    var a = -PI * 0.85 + i * PI * 0.24
+                    draw_line(c + Vector2(cos(a) * w * 0.14, -height * 0.34), c + Vector2(cos(a) * w * 0.46, -height * 0.34 + sin(a) * height * 0.3 + height * 0.28), Color(c2, 0.65), 5)
+                draw_circle(c + Vector2(0, -height * 0.38), 15, c1.darkened(0.08))
+                if name.contains("三明治"):
+                    draw_rect(Rect2(c.x - w * 0.52, c.y - height * 0.05, w * 1.04, height * 0.13), Color(0.45, 0.78, 0.35))
+                    draw_rect(Rect2(c.x - w * 0.52, c.y + height * 0.1, w * 1.04, height * 0.12), Color(0.95, 0.55, 0.45))
+            elif shape == "disc":
+                draw_ellipse(c + Vector2(0, height * 0.3), Vector2(w * 0.6, height * 0.2), c2)
+                draw_ellipse(c + Vector2(0, height * 0.12), Vector2(w * 0.6, height * 0.24), c1)
+                draw_ellipse(c + Vector2(0, -height * 0.08), Vector2(w * 0.54, height * 0.22), c1.lightened(0.14))
+                for i in range(9):
+                    draw_circle(c + Vector2(sin(i * 2.9) * w * 0.42, -height * 0.1 + cos(i * 2.2) * height * 0.12), 8, Color(1, 0.95, 0.8, 0.9))
+                if name.contains("蚵仔") or name.contains("烏魚"):
+                    for i in range(5):
+                        draw_ellipse(c + Vector2(-w * 0.36 + i * w * 0.18, -height * 0.16), Vector2(17, 11), Color(0.45, 0.55, 0.5))
+            elif shape == "egg":
+                draw_ellipse(c, Vector2(w * 0.42, height * 0.54), c1)
+                draw_ellipse(c + Vector2(-w * 0.14, -height * 0.2), Vector2(w * 0.14, height * 0.24), Color(1, 1, 1, 0.35))
+                draw_polyline(PackedVector2Array([c + Vector2(-w * 0.3, -height * 0.3), c + Vector2(-w * 0.12, -height * 0.2), c + Vector2(-w * 0.28, -height * 0.08), c + Vector2(-w * 0.08, 0)]), c2, 5)
+            elif shape == "bean":
+                if name.contains("咖啡"):
+                    draw_ellipse(c, Vector2(w * 0.44, height * 0.54), Color(0.42, 0.25, 0.13))
+                    draw_arc(c, height * 0.5, -1.2, 1.2, 28, Color(0.2, 0.11, 0.05), 9)
+                    draw_arc(c, height * 0.5, PI - 1.2, PI + 1.2, 28, Color(0.2, 0.11, 0.05), 9)
+                else:
+                    draw_ellipse(c + Vector2(0, -height * 0.24), Vector2(w * 0.4, height * 0.32), c1)
+                    draw_ellipse(c + Vector2(0, height * 0.26), Vector2(w * 0.46, height * 0.34), c1)
+                    for i in range(10):
+                        draw_circle(c + Vector2(sin(i * 2.6) * w * 0.3, -height * 0.36 + (i % 5) * height * 0.18), 6, Color(c2, 0.6))
+            elif shape == "sausage":
+                draw_line(c + Vector2(0, height * 0.55), c + Vector2(0, -height * 0.85), Color(0.72, 0.52, 0.3), 9)
+                for i in range(3):
+                    var yy = -height * 0.34 + i * height * 0.34
+                    draw_ellipse(c + Vector2(0, yy), Vector2(w * 0.34, height * 0.2), c1 if i % 2 == 0 else c1.lightened(0.13))
+                    draw_arc(c + Vector2(0, yy), w * 0.3, 0.3, PI - 0.3, 20, Color(1, 1, 1, 0.4), 6)
+                if name.contains("蝦捲"):
+                    draw_ellipse(c + Vector2(0, height * 0.42), Vector2(w * 0.4, height * 0.14), Color(0.95, 0.75, 0.4))
+            else:  # ball 麻糬/芋圓/貢丸
+                draw_circle(c, w * 0.52, c1)
+                draw_circle(c + Vector2(-w * 0.18, -height * 0.2), w * 0.2, Color(1, 1, 1, 0.45))
+                for i in range(8):
+                    draw_circle(c + Vector2(sin(i * 2.8) * w * 0.4, cos(i * 2.1) * height * 0.38), 6, Color(1, 1, 1, 0.65))
+            monster_face(c + Vector2(0, -height * 0.02), w * 0.9, height * 0.9)
+        "puppet", "lion", "monkey", "sheep", "zombie", "tree", "bigtree", "rock", "lantern", "balloon", "umbrella", "turtle":
+            if shape == "puppet":
+                for sx in [-1, 1]:
+                    draw_line(c + Vector2(sx * w * 0.55, -height * 0.95), c + Vector2(sx * w * 0.62, height * 0.05), Color(1, 1, 1, 0.7), 3)
+                    draw_line(c + Vector2(sx * w * 0.2, -height * 0.95), c + Vector2(sx * w * 0.3, -height * 0.55), Color(1, 1, 1, 0.7), 3)
+                var robe = PackedVector2Array([c + Vector2(-w * 0.3, -height * 0.18), c + Vector2(w * 0.3, -height * 0.18), c + Vector2(w * 0.58, height * 0.52), c + Vector2(-w * 0.58, height * 0.52)])
+                draw_colored_polygon(robe, Color(0.25, 0.35, 0.85))
+                draw_line(c + Vector2(0, -height * 0.18), c + Vector2(0, height * 0.5), Color(1, 0.85, 0.3), 8)
+                for sx in [-1, 1]:
+                    draw_line(c + Vector2(sx * w * 0.3, -height * 0.05), c + Vector2(sx * w * 0.66, height * 0.08), Color(0.25, 0.35, 0.85), 30)
+                    draw_circle(c + Vector2(sx * w * 0.68, height * 0.09), 17, c1)
+                draw_circle(c + Vector2(0, -height * 0.42), w * 0.34, c1)
+                draw_arc(c + Vector2(0, -height * 0.5), w * 0.36, PI, TAU, 28, Color(0.15, 0.12, 0.12), 20)
+                for sx in [-1, 1]:
+                    var plume = PackedVector2Array([c + Vector2(sx * w * 0.24, -height * 0.68), c + Vector2(sx * w * 0.72, -height * 1.0), c + Vector2(sx * w * 0.42, -height * 0.6)])
+                    draw_colored_polygon(plume, Color(0.9, 0.3, 0.35))
+                    draw_ellipse(c + Vector2(sx * w * 0.22, -height * 0.34), Vector2(15, 9), Color(0.92, 0.35, 0.4, 0.8))
+                monster_face(c + Vector2(0, -height * 0.42), w * 0.62, height * 0.66)
+                feet_drawn = true
+            elif shape == "lion":
+                for i in range(14):
+                    var a = TAU * i / 14.0
+                    draw_circle(c + Vector2(cos(a) * w * 0.46, sin(a) * height * 0.44), w * 0.2, Color(0.85, 0.45, 0.16) if i % 2 == 0 else Color(0.95, 0.62, 0.2))
+                draw_circle(c, w * 0.48, c1)
+                for sx in [-1, 1]:
+                    draw_circle(c + Vector2(sx * w * 0.34, -height * 0.4), w * 0.14, c2)
+                    draw_arc(c + Vector2(sx * w * 0.2, -height * 0.24), w * 0.13, PI, TAU, 18, Color(0.25, 0.15, 0.08), 7)
+                draw_ellipse(c + Vector2(0, height * 0.16), Vector2(w * 0.3, height * 0.2), Color(1, 0.92, 0.78))
+                # 劍獅咬劍
+                draw_line(c + Vector2(-w * 0.62, height * 0.22), c + Vector2(w * 0.62, height * 0.22), Color(0.85, 0.88, 0.92), 11)
+                var tip = PackedVector2Array([c + Vector2(w * 0.62, height * 0.15), c + Vector2(w * 0.86, height * 0.22), c + Vector2(w * 0.62, height * 0.29)])
+                draw_colored_polygon(tip, Color(0.85, 0.88, 0.92))
+                draw_rect(Rect2(c.x - w * 0.72, c.y + height * 0.16, 18, height * 0.13), Color(0.5, 0.3, 0.14))
+                monster_face(c + Vector2(0, -height * 0.06), w * 0.86, height * 0.86)
+            elif shape == "monkey":
+                draw_arc(c + Vector2(w * 0.52, height * 0.2), w * 0.36, -1.8, 1.4, 28, c2, 13)
+                draw_ellipse(c + Vector2(0, height * 0.22), Vector2(w * 0.44, height * 0.34), c1)
+                draw_ellipse(c + Vector2(0, height * 0.28), Vector2(w * 0.28, height * 0.24), Color(0.95, 0.85, 0.68))
+                for sx in [-1, 1]:
+                    draw_circle(c + Vector2(sx * w * 0.44, -height * 0.34), w * 0.19, c1)
+                    draw_circle(c + Vector2(sx * w * 0.44, -height * 0.34), w * 0.1, Color(0.95, 0.72, 0.62))
+                    draw_line(c + Vector2(sx * w * 0.38, height * 0.08), c + Vector2(sx * w * 0.68, height * 0.34), c1, 24)
+                draw_circle(c + Vector2(0, -height * 0.34), w * 0.4, c1)
+                draw_ellipse(c + Vector2(0, -height * 0.24), Vector2(w * 0.32, height * 0.26), Color(0.96, 0.86, 0.7))
+                draw_arc(c + Vector2(w * 0.58, height * 0.42), w * 0.26, 0.4, 2.4, 22, Color(0.98, 0.85, 0.3), 14)
+                monster_face(c + Vector2(0, -height * 0.3), w * 0.7, height * 0.74)
+            elif shape == "sheep":
+                for i in range(16):
+                    var a = TAU * i / 16.0
+                    draw_circle(c + Vector2(cos(a) * w * 0.42, sin(a) * height * 0.4), w * 0.24, c1)
+                draw_circle(c, w * 0.46, c1)
+                for sx in [-1, 1]:
+                    draw_arc(c + Vector2(sx * w * 0.42, -height * 0.34), w * 0.17, 0, TAU * 0.85, 24, Color(0.82, 0.7, 0.52), 11)
+                    draw_ellipse(c + Vector2(sx * w * 0.46, -height * 0.18), Vector2(w * 0.15, height * 0.08), Color(0.45, 0.4, 0.42))
+                draw_ellipse(c + Vector2(0, -height * 0.08), Vector2(w * 0.3, height * 0.34), Color(0.42, 0.38, 0.4))
+                monster_face(c + Vector2(0, -height * 0.08), w * 0.58, height * 0.66, 0, false)
+            elif shape == "zombie":
+                draw_rect(Rect2(c.x - w * 0.4, c.y - height * 0.05, w * 0.8, height * 0.58), Color(0.35, 0.42, 0.55))
+                draw_line(c + Vector2(0, -height * 0.05), c + Vector2(0, height * 0.5), Color(0.9, 0.9, 0.88), 7)
+                for sx in [-1, 1]:
+                    draw_line(c + Vector2(sx * w * 0.36, height * 0.05), c + Vector2(sx * w * 0.78, -height * 0.12), c1, 30)
+                    draw_circle(c + Vector2(sx * w * 0.8, -height * 0.13), 19, c1)
+                draw_circle(c + Vector2(0, -height * 0.36), w * 0.38, c1)
+                for i in range(5):
+                    draw_line(c + Vector2(-w * 0.26 + i * w * 0.13, -height * 0.66), c + Vector2(-w * 0.3 + i * w * 0.15, -height * 0.5), Color(0.2, 0.2, 0.22), 8)
+                draw_line(c + Vector2(w * 0.16, -height * 0.52), c + Vector2(w * 0.3, -height * 0.36), Color(0.3, 0.45, 0.28), 5)
+                for i in range(4):
+                    draw_line(c + Vector2(w * (0.18 + i * 0.035), -height * (0.5 - i * 0.04)), c + Vector2(w * (0.24 + i * 0.035), -height * (0.44 - i * 0.04)), Color(0.25, 0.2, 0.16), 4)
+                monster_face(c + Vector2(0, -height * 0.34), w * 0.68, height * 0.72)
+            elif shape == "tree" or shape == "bigtree":
+                draw_rect(Rect2(c.x - w * 0.14, c.y - height * 0.05, w * 0.28, height * 0.56), Color(0.45, 0.3, 0.17))
+                for sx in [-1, 1]:
+                    draw_line(c + Vector2(sx * w * 0.1, height * 0.05), c + Vector2(sx * w * 0.58, -height * 0.22), Color(0.45, 0.3, 0.17), 24)
+                    draw_line(c + Vector2(0, height * 0.48), c + Vector2(sx * w * 0.42, height * 0.56), Color(0.4, 0.27, 0.15), 16)
+                for off in [Vector2(-w * 0.42, -height * 0.34), Vector2(w * 0.42, -height * 0.34), Vector2(0, -height * 0.58), Vector2(-w * 0.2, -height * 0.14), Vector2(w * 0.22, -height * 0.14)]:
+                    draw_circle(c + off, w * 0.36, c1)
+                    draw_circle(c + off + Vector2(-14, -16), w * 0.2, c1.lightened(0.22))
+                for i in range(7):
+                    draw_circle(c + Vector2(sin(i * 2.5) * w * 0.52, -height * 0.36 + cos(i * 1.8) * height * 0.24), 11, Color(0.95, 0.5, 0.3))
+                monster_face(c + Vector2(0, height * 0.08), w * 0.72, height * 0.76)
+                feet_drawn = true
+            elif shape == "rock":
+                var pts = PackedVector2Array([c + Vector2(-w * 0.56, height * 0.48), c + Vector2(-w * 0.44, -height * 0.24), c + Vector2(-w * 0.1, -height * 0.58), c + Vector2(w * 0.38, -height * 0.44), c + Vector2(w * 0.58, height * 0.1), c + Vector2(w * 0.44, height * 0.48)])
+                draw_colored_polygon(pts, c1)
+                var pts2 = PackedVector2Array([c + Vector2(-w * 0.1, -height * 0.58), c + Vector2(w * 0.38, -height * 0.44), c + Vector2(w * 0.58, height * 0.1), c + Vector2(w * 0.1, height * 0.48), c + Vector2(-w * 0.05, 0)])
+                draw_colored_polygon(pts2, c2)
+                draw_polyline(PackedVector2Array([c + Vector2(-w * 0.36, -height * 0.2), c + Vector2(-w * 0.18, 0), c + Vector2(-w * 0.34, height * 0.24)]), Color(0.32, 0.32, 0.38), 5)
+                draw_ellipse(c + Vector2(-w * 0.2, -height * 0.5), Vector2(w * 0.24, height * 0.08), Color(0.4, 0.68, 0.36, 0.85))
+                monster_face(c, w, height)
+            elif shape == "lantern":
+                draw_circle(c, w * 0.72, Color(1, 0.75, 0.3, 0.22))
+                draw_ellipse(c, Vector2(w * 0.5, height * 0.56), c1)
+                for i in range(5):
+                    draw_arc(c + Vector2((i - 2) * w * 0.13, 0), height * 0.54, -1.3, 1.3, 26, Color(c2, 0.65), 5)
+                    draw_arc(c + Vector2((i - 2) * w * 0.13, 0), height * 0.54, PI - 1.3, PI + 1.3, 26, Color(c2, 0.45), 5)
+                draw_rect(Rect2(c.x - w * 0.24, c.y - height * 0.66, w * 0.48, height * 0.13), Color(0.55, 0.35, 0.16))
+                draw_rect(Rect2(c.x - w * 0.24, c.y + height * 0.53, w * 0.48, height * 0.13), Color(0.55, 0.35, 0.16))
+                for i in range(5):
+                    draw_line(c + Vector2(-w * 0.18 + i * w * 0.09, height * 0.66), c + Vector2(-w * 0.2 + i * w * 0.1, height * 0.88), Color(0.9, 0.3, 0.3), 5)
+                draw_line(c + Vector2(0, -height * 0.66), c + Vector2(0, -height * 0.92), Color(0.4, 0.28, 0.14), 5)
+                monster_face(c, w * 0.9, height * 0.9)
+                feet_drawn = true
+            elif shape == "balloon":
+                for i in range(6):
+                    var a0 = PI * (0.08 + i * 0.14)
+                    draw_arc(c + Vector2(0, -height * 0.22), w * 0.56, a0, a0 + 0.32, 14, Color.from_hsv(i / 6.0, 0.72, 0.95), 34)
+                draw_ellipse(c + Vector2(0, -height * 0.22), Vector2(w * 0.56, height * 0.5), Color(c1, 0.35))
+                for sx in [-1, 1]:
+                    draw_line(c + Vector2(sx * w * 0.34, height * 0.16), c + Vector2(sx * w * 0.22, height * 0.44), Color(0.45, 0.32, 0.18), 5)
+                draw_rect(Rect2(c.x - w * 0.26, c.y + height * 0.42, w * 0.52, height * 0.3), Color(0.68, 0.48, 0.26))
+                for i in range(4):
+                    draw_line(c + Vector2(-w * 0.26 + i * w * 0.17, height * 0.42), c + Vector2(-w * 0.26 + i * w * 0.17, height * 0.72), Color(0.48, 0.32, 0.16), 5)
+                monster_face(c + Vector2(0, -height * 0.24), w * 0.9, height * 0.9)
+                feet_drawn = true
+            elif shape == "umbrella":
+                var pts = PackedVector2Array()
+                for i in range(25):
+                    var a = PI + PI * i / 24.0
+                    pts.append(c + Vector2(cos(a) * w * 0.72, -height * 0.05 + sin(a) * height * 0.52))
+                draw_colored_polygon(pts, c1)
+                for i in range(5):
+                    var a = PI + PI * i / 4.0
+                    draw_line(c + Vector2(0, -height * 0.57), c + Vector2(cos(a) * w * 0.72, -height * 0.05 + sin(a) * height * 0.52), Color(c2, 0.7), 5)
+                draw_line(c + Vector2(0, -height * 0.62), c + Vector2(0, height * 0.5), Color(0.35, 0.25, 0.16), 9)
+                draw_arc(c + Vector2(w * 0.14, height * 0.5), w * 0.14, 0, PI, 20, Color(0.35, 0.25, 0.16), 9)
+                for i in range(6):
+                    var rx = c.x - w * 0.62 + i * w * 0.25
+                    draw_line(Vector2(rx, c.y - height * 0.02), Vector2(rx - 12, c.y + height * 0.24), Color(0.5, 0.8, 1, 0.85), 5)
+                monster_face(c + Vector2(0, -height * 0.18), w * 0.86, height * 0.86)
+            else:  # turtle 龜山島
+                draw_ellipse(c + Vector2(0, height * 0.18), Vector2(w * 0.62, height * 0.38), c2)
+                draw_ellipse(c + Vector2(0, height * 0.05), Vector2(w * 0.56, height * 0.4), c1)
+                for i in range(6):
+                    var pp = c + Vector2(sin(i * 2.4) * w * 0.36, -height * 0.12 + cos(i * 1.7) * height * 0.2)
+                    draw_arc(pp, w * 0.15, 0, TAU, 6, Color(c2, 0.8), 5)
+                var isle = PackedVector2Array([c + Vector2(-w * 0.3, -height * 0.3), c + Vector2(w * 0.05, -height * 0.72), c + Vector2(w * 0.42, -height * 0.34)])
+                draw_colored_polygon(isle, Color(0.4, 0.68, 0.38))
+                draw_circle(c + Vector2(-w * 0.62, -height * 0.08), w * 0.22, Color(0.62, 0.82, 0.52))
+                for sx in [-1, 1]:
+                    draw_ellipse(feet + Vector2(sx * w * 0.42, -12), Vector2(w * 0.18, 14), c2)
+                monster_face(c + Vector2(-w * 0.58, -height * 0.12), w * 0.5, height * 0.6)
+                feet_drawn = true
+        "demon", "REdragon", "REtbird", "REgolem":
+            if shape == "REdragon":
+                for i in range(7):
+                    var pp = c + Vector2(sin(i * 0.9) * w * 0.42, height * 0.42 - i * height * 0.15)
+                    draw_circle(pp, w * (0.3 - i * 0.02), c1 if i % 2 == 0 else c1.lightened(0.15))
+                    var spike = PackedVector2Array([pp + Vector2(-14, -w * 0.22), pp + Vector2(0, -w * 0.48), pp + Vector2(14, -w * 0.22)])
+                    draw_colored_polygon(spike, c2)
+                var head = c + Vector2(sin(6 * 0.9) * w * 0.42, -height * 0.52)
+                draw_ellipse(head, Vector2(w * 0.36, height * 0.26), c1)
+                draw_ellipse(head + Vector2(-w * 0.3, height * 0.08), Vector2(w * 0.24, height * 0.13), c1.lightened(0.18))
+                for sx in [-1, 1]:
+                    draw_line(head + Vector2(sx * w * 0.16, -height * 0.2), head + Vector2(sx * w * 0.42, -height * 0.46), Color(0.95, 0.85, 0.55), 9)
+                    draw_arc(head + Vector2(-w * 0.42, height * 0.1), w * 0.3, 2.6, 4.4, 20, Color(0.95, 0.9, 0.75), 5)
+                monster_face(head + Vector2(-w * 0.08, -height * 0.04), w * 0.66, height * 0.72)
+                feet_drawn = true
+            elif shape == "REtbird":
+                for sx in [-1, 1]:
+                    for k in range(3):
+                        var wing = PackedVector2Array([c + Vector2(sx * w * 0.18, -height * 0.05), c + Vector2(sx * w * (0.95 - k * 0.12), -height * (0.62 - k * 0.2)), c + Vector2(sx * w * (0.6 - k * 0.08), height * 0.22)])
+                        draw_colored_polygon(wing, Color.from_hsv(0.05 + k * 0.035, 0.88, 0.95))
+                    for k in range(3):
+                        draw_arc(c + Vector2(sx * w * 0.2, height * 0.34), w * (0.42 + k * 0.14), 0.5 if sx > 0 else 1.9, 1.7 if sx > 0 else 3.1, 24, Color.from_hsv(0.02 + k * 0.04, 0.9, 0.95), 13)
+                draw_ellipse(c, Vector2(w * 0.42, height * 0.5), c1)
+                draw_circle(c + Vector2(0, -height * 0.48), w * 0.3, c1.lightened(0.12))
+                for i in range(5):
+                    var a = -PI * 0.85 + i * PI * 0.18
+                    draw_line(c + Vector2(cos(a) * w * 0.16, -height * 0.68), c + Vector2(cos(a) * w * 0.44, -height * 0.68 + sin(a) * height * 0.3), Color(0.95, 0.35, 0.2), 10)
+                var beak = PackedVector2Array([c + Vector2(-w * 0.14, -height * 0.42), c + Vector2(w * 0.14, -height * 0.42), c + Vector2(0, -height * 0.24)])
+                draw_colored_polygon(beak, Color(0.98, 0.72, 0.2))
+                monster_face(c + Vector2(0, -height * 0.5), w * 0.56, height * 0.62)
+            elif shape == "REgolem":
+                draw_rect(Rect2(c.x - w * 0.52, c.y - height * 0.42, w * 1.04, height * 0.92), c1)
+                for sx in [-1, 1]:
+                    draw_rect(Rect2(c.x + sx * w * 0.52 - (w * 0.3 if sx > 0 else 0), c.y - height * 0.34, w * 0.3, height * 0.72), c2)
+                    draw_circle(c + Vector2(sx * w * 0.67, height * 0.44), w * 0.19, c1)
+                    draw_rect(Rect2(c.x + sx * w * 0.34 - w * 0.17, c.y + height * 0.48, w * 0.34, height * 0.2), c2)
+                for i in range(4):
+                    draw_line(c + Vector2(-w * 0.52, -height * 0.42 + i * height * 0.24), c + Vector2(w * 0.52, -height * 0.42 + i * height * 0.24), Color(c2, 0.75), 6)
+                    draw_line(c + Vector2(-w * 0.3 + i * w * 0.2, -height * 0.42), c + Vector2(-w * 0.3 + i * w * 0.2, height * 0.5), Color(c2, 0.55), 5)
+                draw_circle(c + Vector2(0, height * 0.14), w * 0.17, Color(0.45, 0.95, 0.85))
+                draw_circle(c + Vector2(0, height * 0.14), w * 0.1, Color(0.9, 1, 0.98))
+                draw_ellipse(c + Vector2(-w * 0.3, -height * 0.44), Vector2(w * 0.28, height * 0.09), Color(0.4, 0.68, 0.36))
+                monster_face(c + Vector2(0, -height * 0.22), w * 0.8, height * 0.8)
+                feet_drawn = true
+            else:  # demon
+                for sx in [-1, 1]:
+                    var wing = PackedVector2Array([c + Vector2(sx * w * 0.3, -height * 0.3), c + Vector2(sx * w * 1.0, -height * 0.78), c + Vector2(sx * w * 0.78, -height * 0.28), c + Vector2(sx * w * 0.95, height * 0.08), c + Vector2(sx * w * 0.38, height * 0.12)])
+                    draw_colored_polygon(wing, Color(0.22, 0.1, 0.38, 0.92))
+                    var horn = PackedVector2Array([c + Vector2(sx * w * 0.3, -height * 0.52), c + Vector2(sx * w * 0.62, -height * 0.92), c + Vector2(sx * w * 0.12, -height * 0.62)])
+                    draw_colored_polygon(horn, Color(0.92, 0.85, 0.7))
+                draw_arc(c + Vector2(w * 0.55, height * 0.3), w * 0.36, -0.6, 1.8, 26, c2, 12)
+                var tip = PackedVector2Array([c + Vector2(w * 0.82, height * 0.5), c + Vector2(w * 1.0, height * 0.68), c + Vector2(w * 0.66, height * 0.66)])
+                draw_colored_polygon(tip, Color(0.9, 0.3, 0.35))
+                draw_ellipse(c, Vector2(w * 0.52, height * 0.54), c1)
+                draw_ellipse(c + Vector2(0, height * 0.2), Vector2(w * 0.34, height * 0.3), Color(0.85, 0.6, 0.9, 0.5))
+                draw_line(c + Vector2(w * 0.62, height * 0.55), c + Vector2(w * 0.62, -height * 0.62), Color(0.55, 0.42, 0.2), 9)
+                for dx in [-0.14, 0.0, 0.14]:
+                    draw_line(c + Vector2(w * (0.62 + dx), -height * 0.62), c + Vector2(w * (0.62 + dx), -height * 0.88), Color(0.85, 0.88, 0.92), 7)
+                draw_line(c + Vector2(w * 0.48, -height * 0.62), c + Vector2(w * 0.76, -height * 0.62), Color(0.85, 0.88, 0.92), 7)
+                monster_face(c, w, height)
+        _:  # slime / ball / 未知：依名字變化（觸角/斑點/條紋）
+            var h = abs(hash(name)) % 3
+            draw_ellipse(c + Vector2(0, height * 0.06), Vector2(w * 0.54, height * 0.46), Color(c1, 0.92))
+            draw_ellipse(c + Vector2(-w * 0.18, -height * 0.18), Vector2(w * 0.2, height * 0.16), Color(1, 1, 1, 0.5))
+            if h == 0:
+                for sx in [-1, 1]:
+                    draw_line(c + Vector2(sx * w * 0.2, -height * 0.4), c + Vector2(sx * w * 0.42, -height * 0.72), c2, 8)
+                    draw_circle(c + Vector2(sx * w * 0.44, -height * 0.74), 15, Color(1, 0.85, 0.3))
+            elif h == 1:
+                for i in range(7):
+                    draw_circle(c + Vector2(sin(i * 2.6) * w * 0.38, cos(i * 2.0) * height * 0.32), 14, Color(c2, 0.55))
+            else:
+                for i in range(3):
+                    draw_arc(c + Vector2(0, -height * 0.18 + i * height * 0.22), w * 0.5, 0.3, PI - 0.3, 28, Color(c2, 0.55), 9)
+            monster_face(c, w, height)
+    if not feet_drawn:
+        draw_circle(c + Vector2(-w * 0.56, height * 0.1), w * 0.12, c1)
+        draw_circle(c + Vector2(w * 0.56, height * 0.1), w * 0.12, c1)
+        draw_ellipse(feet + Vector2(-w * 0.24, -8), Vector2(w * 0.17, 12), c2)
+        draw_ellipse(feet + Vector2(w * 0.24, -8), Vector2(w * 0.17, 12), c2)
+    if boss:
+        var cy = c.y - height * 0.62
         var crown = PackedVector2Array()
         for i in range(7):
-            var x = center.x - w * 0.3 + w * 0.6 * i / 6.0
-            crown.append(Vector2(x, cy - (height * 0.16 if i % 2 == 0 else height * 0.05)))
-        crown.append(Vector2(center.x + w * 0.3, cy + height * 0.05))
-        crown.append(Vector2(center.x - w * 0.3, cy + height * 0.05))
+            var x = c.x - w * 0.3 + w * 0.6 * i / 6.0
+            crown.append(Vector2(x, cy - (height * 0.17 if i % 2 == 0 else height * 0.05)))
+        crown.append(Vector2(c.x + w * 0.3, cy + height * 0.05))
+        crown.append(Vector2(c.x - w * 0.3, cy + height * 0.05))
         draw_colored_polygon(crown, Color(1, 0.82, 0.25))
+        draw_circle(c + Vector2(0, cy - height * 0.02), 10, Color(0.9, 0.25, 0.35))
+
 
 func enemy_art(e: Dictionary) -> Array:
     var art = e.get("art", {})
@@ -708,7 +1451,7 @@ func draw_battle():
         var eh = 300.0 if e.get("boss", false) else (240.0 if n == 1 else 195.0)
         var feet = Vector2(ex, 720) + off + Vector2(0, sin(t * 2.6 + idx) * 6)
         var a = enemy_art(e)
-        draw_monster(e["name"], a[0], a[1], feet, eh, e.get("boss", false), float(e.get("flash", 0)) > 0)
+        draw_monster(e["name"], a[0], a[1], feet, eh, e.get("boss", false), float(e.get("flash", 0)) > 0, e.get("elite", false))
         nameplate(feet + Vector2(0, -eh - 34), e["name"], 25)
         hpbar(feet + Vector2(-110, 14), int(e["hp"]), int(e["maxhp"]), Color(0.92, 0.32, 0.3), 220)
         if idx == target_idx and not busy:
@@ -804,11 +1547,14 @@ func make_enemy(key: String) -> Dictionary:
     e["hp"] = int(base["hp"])
     e["flash"] = 0.0
     e["boss"] = base.has("boss")
+    e["elite"] = base.get("art", {}).get("elite", 0) == 1 if base.get("art") is Dictionary else false
     if key == "demon":
         e["art"] = {"s": "demon", "c": ["#4a2a7a", "#1a0b2e"]}
     return e
 
 func start_battle(boss: bool):
+    if trans_t >= 0 or state == "battle":
+        return
     var i = stage()
     battle_stage = i
     battle_boss = boss
@@ -830,12 +1576,11 @@ func start_battle(boss: bool):
             enemies.append(make_enemy("m%d_%d" % [i, randi() % n]))
         log_text = "野生%s出現了！芽芽準備好了！" % enemies[0]["name"]
         play_music("bgm_battle")
-    state = "battle"
     overlay = ""
     target_idx = 0
     quiz_used_battle = false
-    begin_ally_turns()
     sfx("quiz")
+    begin_transition("battle", ("頭目 %s 出現！" % enemies[0]["name"]) if boss else ("野生%s出現！" % enemies[0]["name"]))
 
 func alive_enemies() -> Array:
     return enemies.filter(func(e): return int(e["hp"]) > 0)
@@ -886,6 +1631,8 @@ func hit_enemy(idx: int, dmg: int, crit: bool, who: String):
     log_text = "%s！%s 受到 %d 傷害" % [who, e["name"], dmg]
 
 func ally_attack(powv: float, elem: String, who: String, all := false, magic := false):
+    if cur_ally < 0 or alive_enemies().is_empty() or trans_t >= 0:
+        return
     var m = party()[cur_ally]
     var s = member_stats(m)
     var atk = float(s["mag"] if magic else s["atk"])
@@ -1157,7 +1904,7 @@ func gain_exp(m: Dictionary, amount: int) -> Array:
     return msgs
 
 func battle_win():
-    if state != "battle":
+    if state != "battle" or trans_t >= 0:
         return
     busy = false
     cur_ally = -1
@@ -1192,9 +1939,6 @@ func battle_win():
         sfx("win")
     var was_boss = battle_boss
     var i = battle_stage
-    state = "map"
-    play_music("bgm_town")
-    enc_cool = 2.5
     if was_boss:
         if not G["boss_clear"].has(str(i)):
             G["boss_clear"][str(i)] = true
@@ -1204,14 +1948,13 @@ func battle_win():
         if i == 16:
             G["cleared"] = true
             save_game(true)
-            show_dialog(pages)
-            state = "ending"
+            begin_transition("ending", "勝利！台灣和平了！", pages)
             return
         if int(G["unlocked"]) < i + 1:
             G["unlocked"] = i + 1
             pages.append("通往下一站【%s】的路打通了！\n城鎮→環島地圖前往。" % city(i + 1)["n"])
     save_game(true)
-    show_dialog(pages)
+    begin_transition("map", "勝利！", pages)
 
 func battle_lose():
     var lost = int(G["gold"]) / 10
@@ -1219,18 +1962,15 @@ func battle_lose():
     for m in party():
         m["hp"] = maxi(1, member_stats(m)["maxhp"] / 2)
         m["mp"] = member_stats(m)["maxmp"] / 2
-    state = "map"
-    play_music("bgm_town")
-    enc_cool = 3.0
     save_game(true)
-    show_dialog(["全滅了……芽芽把大家拖回城鎮休息。\n掉了 %d G（10%%）。先去旅館休息、買裝備再挑戰吧！" % lost])
+    begin_transition("map", "全滅了…回城鎮休息", ["全滅了……芽芽把大家拖回城鎮休息。\n掉了 %d G（10%%）。先去旅館休息、買裝備再挑戰吧！" % lost])
 
 # ---------- 地圖互動 ----------
 func interact():
     var i = stage()
     var c = city(i)
     # 頭目
-    if hero_pos.distance_to(Vector2(360, 360)) < 150:
+    if hero_pos.distance_to(BOSS_POS) < 230:
         var need = []
         for mat in D["MATS"][i]:
             if int(G["mats"].get(mat[0], 0)) <= 0:
@@ -1243,13 +1983,13 @@ func interact():
         return
     # 地標
     for j in range(c["lm"].size()):
-        if hero_pos.distance_to(LM_POS[j]) < 110:
+        if hero_pos.distance_to(LM_POS[j]) < 180:
             visit_landmark(j)
             return
     # NPC
     var npcs = npcs_for(i)
     for n in npcs:
-        if hero_pos.distance_to(n["pos"]) < 110:
+        if hero_pos.distance_to(n["pos"]) < 180:
             talk_npc(n)
             return
     show_dialog(["附近沒有可互動的對象。靠近地標★、NPC 或頭目再按互動。"])
@@ -1414,6 +2154,8 @@ func _unhandled_input(ev):
         return
     if not pressed:
         return
+    if trans_t >= 0:
+        return
     # 對話優先
     if not dialog_pages.is_empty():
         if dialog_pages.size() > 1:
@@ -1569,7 +2311,8 @@ func on_button(id: String):
         var dest = int(id.substr(7))
         if dest <= int(G["unlocked"]):
             G["stage"] = dest
-            hero_pos = Vector2(360, 880)
+            hero_pos = SPAWN
+            trail = []
             overlay = ""
             var c = city(dest)
             save_game(true)
@@ -1594,10 +2337,7 @@ func on_button(id: String):
         if battle_boss:
             log_text = "頭目戰不能逃跑！"
         elif randf() < 0.75:
-            state = "map"
-            play_music("bgm_town")
-            enc_cool = 2.5
-            show_dialog(["成功逃跑了！芽芽跑得比誰都快。"])
+            begin_transition("map", "成功逃跑！", ["成功逃跑了！芽芽跑得比誰都快。"])
         else:
             log_text = "逃跑失敗！"
             ally_queue = []
@@ -1656,6 +2396,31 @@ func qc():
     dialog_pages = []
     await get_tree().create_timer(0.4).timeout
     await shot("qc-map0.png")
+    # 碰撞測試：走到房子旁往房子走，位置不應進入碰撞區
+    var obs = obstacles()
+    var house = obs[0]
+    for o in obs:
+        if o["kind"] == "house" and o["pos"].x > 560:
+            house = o
+            break
+    hero_pos = house["pos"] + Vector2(-260, 0)
+    var before = hero_pos
+    for k in range(60):
+        hero_pos = try_move(Vector2(12, 0))
+    print("QC collision house=", house["pos"], " before=", before, " after=", hero_pos, " inside=", collides(hero_pos), " blocked=", hero_pos.x < house["pos"].x - 100)
+    hero_pos = Vector2(1080, 1500)
+    trail = []
+    await get_tree().create_timer(0.4).timeout
+    await shot("qc-map-scroll.png")
+    hero_pos = BOSS_POS + Vector2(0, 420)
+    await get_tree().create_timer(0.4).timeout
+    await shot("qc-map-boss.png")
+    hero_pos = SPAWN
+    # 怪物多樣性
+    state = "gallery"
+    await get_tree().create_timer(0.4).timeout
+    await shot("qc-monsters.png")
+    state = "map"
     # 模擬打野怪勝利+升級
     party()[0]["lv"] = 8
     party().append(new_member("barn", "巴恩", "knight", "earth", 8))
@@ -1664,8 +2429,12 @@ func qc():
         m["hp"] = s["maxhp"]
         m["mp"] = s["maxmp"]
     start_battle(false)
-    await get_tree().create_timer(0.5).timeout
+    await get_tree().create_timer(0.42).timeout
+    await shot("qc-transition.png")
+    print("QC transition mid state=", state, " trans_t=", trans_t)
+    await get_tree().create_timer(0.9).timeout
     await shot("qc-battle0.png")
+    print("QC after transition state=", state)
     for e in enemies:
         e["hp"] = 1
     do_attack()
@@ -1676,10 +2445,12 @@ func qc():
     if state == "battle":
         do_attack()
         await get_tree().create_timer(1.2).timeout
+    await get_tree().create_timer(1.4).timeout
     print("QC after wild win state=", state, " gold=", G["gold"], " exp=", party()[0]["exp"])
     dialog_pages = []
     # 考題
     start_battle(false)
+    await get_tree().create_timer(1.3).timeout
     open_quiz()
     await get_tree().create_timer(0.4).timeout
     await shot("qc-quiz.png")
@@ -1691,6 +2462,7 @@ func qc():
     state = "map"
     G["stage"] = 12
     G["unlocked"] = 16
+    hero_pos = Vector2(1080, 2200)
     dialog_pages = []
     await get_tree().create_timer(0.4).timeout
     await shot("qc-map12.png")
@@ -1709,7 +2481,7 @@ func qc():
         m["hp"] = s2["maxhp"]
         m["mp"] = s2["maxmp"]
     start_battle(true)
-    await get_tree().create_timer(0.5).timeout
+    await get_tree().create_timer(1.3).timeout
     await shot("qc-boss16.png")
     # 存讀檔
     save_game(true)
