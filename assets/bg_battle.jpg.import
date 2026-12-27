@@ -2,16 +2,16 @@
 
 importer="texture"
 type="CompressedTexture2D"
-uid="uid://c1ens1ocvatqv"
-path="res://.godot/imported/monster.png-a9124ca87a863fec5d9c89f167cdbc6b.ctex"
+uid="uid://cboqkuvpvu8yk"
+path="res://.godot/imported/bg_battle.jpg-47a4a2fe52409b3271f3352463dd0fd4.ctex"
 metadata={
 "vram_texture": false
 }
 
 [deps]
 
-source_file="res://assets/monster.png"
-dest_files=["res://.godot/imported/monster.png-a9124ca87a863fec5d9c89f167cdbc6b.ctex"]
+source_file="res://assets/bg_battle.jpg"
+dest_files=["res://.godot/imported/bg_battle.jpg-47a4a2fe52409b3271f3352463dd0fd4.ctex"]
 
 [params]
 
