@@ -21,6 +21,7 @@ var log_text := ""
 var music_name := ""
 # 主角建立
 var create_name_idx := 0
+var custom_name := ""
 var create_gender := "m"
 var create_cls := "hero"
 var NAME_POOL := ["勇者", "阿光", "小葵", "阿哲", "小晴", "阿翔", "芽芽的主人", "環島勇者"]
@@ -148,12 +149,33 @@ func new_member(id: String, name: String, cls: String, elem: String, lv: int) ->
     m["mp"] = s["maxmp"]
     return m
 
+func current_name() -> String:
+    return custom_name if custom_name != "" else NAME_POOL[create_name_idx]
+
+func set_custom_name(n: String):
+    var v = n.strip_edges().replace("\n", "").replace("\r", "")
+    if v.length() > 8:
+        v = v.substr(0, 8)
+    if v != "":
+        custom_name = v
+
+func prompt_name():
+    if OS.has_feature("web"):
+        var cur = current_name().replace("\\", "\\\\").replace("'", "\\'")
+        var res = JavaScriptBridge.eval("prompt('請輸入勇者名字（最多8個字）', '%s')" % cur)
+        if res != null:
+            set_custom_name(str(res))
+    else:
+        custom_name = ""
+        create_name_idx = (create_name_idx + 1) % NAME_POOL.size()
+    queue_redraw()
+
 func new_game():
     var cls_elem = {"hero": "light", "knight": "earth", "mage": "fire", "priest": "water", "thief": "dark", "hunter": "wind"}
     G = {
-        "name": NAME_POOL[create_name_idx], "gender": create_gender, "cls": create_cls,
+        "name": current_name(), "gender": create_gender, "cls": create_cls,
         "stage": 0, "unlocked": 0, "gold": 120, "bond": 10,
-        "party": [new_member("hero", NAME_POOL[create_name_idx], create_cls, cls_elem[create_cls], 1)],
+        "party": [new_member("hero", current_name(), create_cls, cls_elem[create_cls], 1)],
         "items": {"herb": 3, "ether": 1}, "gear_bag": [], "mats": {},
         "boss_clear": {}, "lm_done": {}, "npc_done": {}, "quiz_done": {},
         "recruited": {}, "cleared": false,
@@ -331,7 +353,8 @@ func draw_create():
     sprite("hero", Vector2(290, 430), 230)
     sprite("yaya", Vector2(450, 430), 150)
     label("芽芽會全程陪你環島！", Vector2(36, 478), 28, CREAM, HORIZONTAL_ALIGNMENT_CENTER, 648)
-    add_btn(Rect2(90, 505, 540, 76), "cname", "名字：%s  ⟳" % NAME_POOL[create_name_idx], 36)
+    add_btn(Rect2(90, 505, 400, 76), "cname", "名字：%s（改名）" % current_name(), 32)
+    add_btn(Rect2(506, 505, 124, 76), "cname_random", "隨機", 32)
     add_btn(Rect2(90, 596, 262, 76), "cgender_m", ("● " if create_gender == "m" else "") + "男生", 36, Color(1, 0.9, 0.6) if create_gender == "m" else CREAM)
     add_btn(Rect2(368, 596, 262, 76), "cgender_f", ("● " if create_gender == "f" else "") + "女生", 36, Color(1, 0.9, 0.6) if create_gender == "f" else CREAM)
     label("選擇職業", Vector2(90, 730), 34, Color(1, 0.9, 0.55))
@@ -429,7 +452,7 @@ func draw_dialog():
     panel(Rect2(28, 820, 664, 300), NAVY, GOLD, 24)
     wrap_label(dialog_pages[0], Vector2(56, 884), 32, CREAM, 608, 6)
     if dialog_pages.size() > 1:
-        label("點一下繼續 ▸", Vector2(470, 1096), 27, Color(1, 0.9, 0.5))
+        label("點一下繼續 ▶", Vector2(470, 1096), 27, Color(1, 0.9, 0.5))
     elif dialog_choices.size() > 0:
         for i in range(dialog_choices.size()):
             add_btn(Rect2(56, 1032 - (dialog_choices.size() - 1 - i) * 0, 608, 0), "noop", "", 1)  # placeholder removed below
@@ -441,7 +464,7 @@ func draw_dialog():
             r.position.y = 1132 - (dialog_choices.size() - 1 - i) * 72
             add_btn(r, "choice_%d" % i, dialog_choices[i], 31)
     else:
-        label("點一下關閉 ▸", Vector2(470, 1096), 27, Color(1, 0.9, 0.5))
+        label("點一下關閉 ▶", Vector2(470, 1096), 27, Color(1, 0.9, 0.5))
 
 # ---------- 城鎮/商店/裝備/環島 ----------
 func recruit_candidate() -> Dictionary:
@@ -1445,6 +1468,9 @@ func on_button(id: String):
             show_dialog(["存檔讀不到，開始新冒險吧。"])
             state = "create"
     elif id == "cname":
+        prompt_name()
+    elif id == "cname_random":
+        custom_name = ""
         create_name_idx = (create_name_idx + 1) % NAME_POOL.size()
     elif id == "cgender_m":
         create_gender = "m"
@@ -1620,10 +1646,13 @@ func qc():
     await get_tree().create_timer(0.6).timeout
     await shot("qc-title.png")
     state = "create"
+    set_custom_name("陳小志")
+    print("QC rename current=", current_name())
     await get_tree().create_timer(0.4).timeout
     await shot("qc-create.png")
     create_cls = "hero"
     new_game()
+    print("QC rename in game=", G.get("name"), " party=", party()[0].get("name"))
     dialog_pages = []
     await get_tree().create_timer(0.4).timeout
     await shot("qc-map0.png")
@@ -1687,7 +1716,7 @@ func qc():
     var gold_before = G["gold"]
     G = {}
     var ok = load_game()
-    print("QC save/load ok=", ok, " gold match=", G.get("gold") == gold_before, " stage=", G.get("stage"))
+    print("QC save/load ok=", ok, " gold match=", G.get("gold") == gold_before, " stage=", G.get("stage"), " name=", G.get("name"))
     print("QC DONE")
     get_tree().quit()
 
