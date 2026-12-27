@@ -46,6 +46,36 @@ const SPAWN := Vector2(1080, 3350)
 const BOSS_POS := Vector2(1080, 720)
 var joy := Vector2.ZERO
 var joy_active := false
+var joy_home := Vector2(118, 1145)
+var joy_base := Vector2(118, 1145)
+var hero_vel := Vector2.ZERO
+var cam_init := false
+var step_side := false
+var last_step_phase := 0.0
+var follower_pos: Array = []
+var follower_dir: Array = []
+var yaya_pos := Vector2.ZERO
+var yaya_dir := 1.0
+var parts: Array = []
+var trauma := 0.0
+var hitstop_t := 0.0
+var btn_press := {}
+var dialog_chars := 0.0
+var dialog_page_ref := ""
+var actor_off := {}
+var actor_flash := {}
+var member_disp: Array = []
+var hurt_vig_t := 0.0
+var yaya_off := Vector2.ZERO
+var win_started := false
+var last_attack_dur := 0.0
+var trans_dur := 1.15
+var sfx_pool: Array = []
+var sfx_idx := 0
+var sfx_cache := {}
+var obs_cache: Array = []
+var obs_stage := -1
+const MAX_SPEED := 368.0
 var step_acc := 0.0
 var enc_cool := 0.0
 # 戰鬥
@@ -108,6 +138,10 @@ func _ready():
         tex["mon_" + mk] = load("res://assets/mon_%s.png" % mk)
     for pn in ["house1", "shophouse", "farmhouse", "cityhouse", "stall1", "stall2", "banyan", "palm", "sakura", "pine", "bamboo", "rock", "pond", "temple", "lighthouse", "lantern", "gate", "mill"]:
         tex["prop_" + pn] = load("res://assets/prop_%s.png" % pn)
+    for k in range(10):
+        var p := AudioStreamPlayer.new()
+        add_child(p)
+        sfx_pool.append(p)
     play_music("bgm_title")
     if "--qc" in OS.get_cmdline_user_args():
         qc()
@@ -124,12 +158,17 @@ func play_music(n: String):
     if music_on:
         $Music.play()
 
-func sfx(n: String):
+func sfx(n: String, vol := -2.0, pitch := 1.0):
     if not sfx_on:
         return
-    $Sfx.stream = load("res://audio/%s.wav" % n)
-    $Sfx.volume_db = -2
-    $Sfx.play()
+    if not sfx_cache.has(n):
+        sfx_cache[n] = load("res://audio/%s.wav" % n)
+    var p: AudioStreamPlayer = sfx_pool[sfx_idx % sfx_pool.size()] if not sfx_pool.is_empty() else $Sfx
+    sfx_idx += 1
+    p.stream = sfx_cache[n]
+    p.volume_db = vol
+    p.pitch_scale = pitch
+    p.play()
 
 # Web 音訊需使用者手勢解鎖：首次點擊/觸控就重播音樂+確認音
 func unlock_audio():
@@ -220,7 +259,11 @@ func new_game():
         "recruited": {}, "cleared": false,
     }
     hero_pos = SPAWN
+    hero_vel = Vector2.ZERO
+    cam_init = false
     trail = []
+    follower_pos = []
+    yaya_pos = Vector2.ZERO
     state = "map"
     overlay = ""
     play_music("bgm_town")
@@ -259,16 +302,26 @@ func has_save() -> bool:
 
 # ---------- 對話 ----------
 func show_dialog(pages: Array, choices: Array = [], cb := "", ctx := {}):
+    dialog_chars = 0.0
+    dialog_page_ref = ""
     dialog_pages = pages.duplicate()
     dialog_choices = choices
     dialog_cb = cb
     dialog_ctx = ctx
     queue_redraw()
 
+func dialog_typing() -> bool:
+    return not dialog_pages.is_empty() and dialog_chars < float(str(dialog_pages[0]).length())
+
 func dialog_next():
+    if dialog_typing():
+        dialog_chars = 99999.0
+        return
     if dialog_pages.size() > 1:
         dialog_pages.pop_front()
-        sfx("dialog")
+        dialog_chars = 0.0
+        dialog_page_ref = ""
+        sfx("dialog", -8, randf_range(0.95, 1.05))
     elif dialog_choices.size() > 0:
         pass  # 等選項
     else:
@@ -296,8 +349,13 @@ func panel(r: Rect2, fill: Color, border := GOLD, radius := 18):
     draw_style_box(sb, r)
 
 func add_btn(r: Rect2, id: String, txt: String, size := 34, fill := CREAM, col := INK):
-    panel(r, fill, GOLD, 22)
-    label(txt, r.position + Vector2(6, r.size.y / 2 + size * 0.36), size, col, HORIZONTAL_ALIGNMENT_CENTER, r.size.x - 12)
+    var press := 0.0
+    if btn_press.get("id", "") == id and float(btn_press.get("t", 1.0)) < 0.22:
+        press = sin(clamp(float(btn_press["t"]) / 0.22, 0.0, 1.0) * PI)
+    var rr = r.grow(-4.0 * press) if press > 0.01 else r
+    var f = fill.darkened(0.13 * press) if press > 0.01 else fill
+    panel(rr, f, GOLD, 22)
+    label(txt, rr.position + Vector2(6, rr.size.y / 2 + size * 0.36 + 2.0 * press), size, col, HORIZONTAL_ALIGNMENT_CENTER, rr.size.x - 12)
     btns.append({"r": r, "id": id})
 
 func draw_ellipse(c: Vector2, r: Vector2, col: Color):
@@ -307,16 +365,14 @@ func draw_ellipse(c: Vector2, r: Vector2, col: Color):
         pts.append(c + Vector2(cos(a) * r.x, sin(a) * r.y))
     draw_colored_polygon(pts, col)
 
-func sprite(name: String, feet: Vector2, height: float, mod := Color.WHITE, flip := false):
+func sprite(name: String, feet: Vector2, height: float, mod := Color.WHITE, flip := false, rot := 0.0, scl := Vector2.ONE):
     var tx: Texture2D = tex[name]
     var w = height * tx.get_width() / tx.get_height()
-    draw_ellipse(feet + Vector2(0, -4), Vector2(w * 0.36, 10), Color(0, 0, 0, 0.28))
-    if flip:
-        draw_set_transform(feet, 0, Vector2(-1, 1))
-        draw_texture_rect(tx, Rect2(-w / 2, -height, w, height), false, mod)
-        draw_set_transform(Vector2.ZERO, 0, Vector2.ONE)
-    else:
-        draw_texture_rect(tx, Rect2(feet.x - w / 2, feet.y - height, w, height), false, mod)
+    draw_ellipse(feet + Vector2(0, -4), Vector2(w * 0.36 * scl.x, 10), Color(0, 0, 0, 0.28 * mod.a))
+    var sx = (-1.0 if flip else 1.0) * scl.x
+    draw_set_transform(feet, rot, Vector2(sx, scl.y))
+    draw_texture_rect(tx, Rect2(-w / 2, -height, w, height), false, mod)
+    draw_set_transform(Vector2.ZERO, 0, Vector2.ONE)
 
 func member_sprite(m: Dictionary) -> String:
     var id = str(m.get("id", "hero"))
@@ -338,18 +394,47 @@ func nameplate(c: Vector2, txt: String, size := 26):
     panel(Rect2(c.x - w / 2, c.y - 23, w, 42), Color(0.07, 0.11, 0.24, 0.8), Color(GOLD, 0.85), 21)
     label(txt, Vector2(c.x - w / 2, c.y + 8), size, CREAM, HORIZONTAL_ALIGNMENT_CENTER, w)
 
-func hpbar(pos: Vector2, hp: int, mx: int, col: Color, w := 220.0):
+func hpbar(pos: Vector2, hp: int, mx: int, col: Color, w := 220.0, disp := -1.0):
     panel(Rect2(pos - Vector2(4, 4), Vector2(w + 8, 28)), Color(0.05, 0.08, 0.16, 0.85), Color(1, 1, 1, 0.5), 14)
+    if disp >= 0.0 and disp > float(hp):
+        var gb := StyleBoxFlat.new()
+        gb.bg_color = Color(1, 0.92, 0.75, 0.95)
+        gb.set_corner_radius_all(10)
+        draw_style_box(gb, Rect2(pos, Vector2(w * clamp(disp / max(mx, 1), 0, 1), 20)))
     var sb := StyleBoxFlat.new()
     sb.bg_color = col
     sb.set_corner_radius_all(10)
     draw_style_box(sb, Rect2(pos, Vector2(w * clamp(float(hp) / max(mx, 1), 0, 1), 20)))
 
-func add_float(txt: String, pos: Vector2, col: Color):
-    floats.append({"text": txt, "pos": pos, "color": col, "t": 0.0})
+func add_float(txt: String, pos: Vector2, col: Color, big := false):
+    floats.append({"text": txt, "pos": pos + Vector2(-230 + randf_range(-14, 14), 0), "color": col, "t": 0.0, "big": big})
+
+func burst(pos: Vector2, col: Color, n := 14, speed := 260.0, size := 7.0, grav := 520.0, life := 0.55):
+    for k in range(n):
+        var a = randf() * TAU
+        var sp = speed * randf_range(0.35, 1.15)
+        parts.append({"pos": pos, "vel": Vector2(cos(a), sin(a) - 0.35) * sp, "col": col,
+            "t": 0.0, "life": life * randf_range(0.6, 1.25), "size": size * randf_range(0.55, 1.4), "grav": grav})
+
+func dust(pos: Vector2, n := 3):
+    for k in range(n):
+        parts.append({"pos": pos + Vector2(randf_range(-16, 16), randf_range(-4, 2)),
+            "vel": Vector2(randf_range(-46, 46), randf_range(-58, -18)), "col": Color(0.92, 0.86, 0.72, 0.5),
+            "t": 0.0, "life": randf_range(0.35, 0.6), "size": randf_range(6, 13), "grav": -60.0})
+
+func add_trauma(v: float):
+    trauma = clamp(trauma + v, 0.0, 1.0)
+
+func shake_off() -> Vector2:
+    if trauma <= 0.001:
+        return Vector2.ZERO
+    var m = trauma * trauma * 26.0
+    return Vector2(sin(t * 91.0) + sin(t * 57.0) * 0.6, cos(t * 83.0) + sin(t * 67.0) * 0.6) * m * 0.62
 
 # ---------- 主迴圈 ----------
 func obstacles() -> Array:
+    if obs_stage == stage() and not obs_cache.is_empty():
+        return obs_cache
     var rng := RandomNumberGenerator.new()
     rng.seed = 12345 + stage() * 997
     var out := []
@@ -367,6 +452,8 @@ func obstacles() -> Array:
             if pos.distance_to(o["pos"]) < 300: bad = true
         if bad: continue
         out.append({"kind": kinds[out.size() % kinds.size()], "pos": pos, "seed": rng.randf()})
+    obs_cache = out
+    obs_stage = stage()
     return out
 
 func collides(pos: Vector2) -> bool:
@@ -401,62 +488,181 @@ func try_move(delta: Vector2) -> Vector2:
 
 func begin_transition(to: String, text: String, pages: Array = []):
     trans_t = 0.0
+    trans_dur = 1.0 if to == "battle" else 0.8
     trans_to = to
     trans_text = text
     trans_pages = pages
     trans_mid = false
     joy = Vector2.ZERO
     joy_active = false
+    hero_vel = Vector2.ZERO
+    if to == "battle":
+        sfx("whoosh", -4, 0.8)
+
+func trail_pos(dist: float) -> Vector2:
+    if trail.is_empty():
+        return hero_pos
+    var acc := 0.0
+    var prev: Vector2 = hero_pos
+    for p in trail:
+        var seg = prev.distance_to(p)
+        if acc + seg >= dist:
+            return prev.lerp(p, (dist - acc) / max(seg, 0.001))
+        acc += seg
+        prev = p
+    return prev
 
 func _process(d):
     t += d
     enc_cool = max(0, enc_cool - d)
+    # 命中頓幀：世界短暫凍結，操作感的關鍵
+    var ed = d
+    if hitstop_t > 0:
+        hitstop_t -= d
+        ed = d * 0.08
+    # 按鈕按壓 / 對話打字機 / 受傷紅暈
+    if not btn_press.is_empty():
+        btn_press["t"] = float(btn_press.get("t", 0.0)) + d
+        if float(btn_press["t"]) > 0.3:
+            btn_press = {}
+    hurt_vig_t = max(0, hurt_vig_t - d)
+    if not dialog_pages.is_empty():
+        var page = str(dialog_pages[0])
+        if dialog_page_ref != page:
+            dialog_page_ref = page
+            dialog_chars = 0.0
+        if dialog_chars < page.length():
+            var before = int(dialog_chars)
+            dialog_chars += d * 58.0
+            if int(dialog_chars) / 4 != before / 4:
+                sfx("blip", -20, randf_range(0.92, 1.1))
+    # 粒子
+    for p in parts:
+        p["t"] = float(p["t"]) + ed
+        p["vel"] = p["vel"] + Vector2(0, float(p["grav"])) * ed
+        p["pos"] = p["pos"] + p["vel"] * ed
+    parts = parts.filter(func(p): return float(p["t"]) < float(p["life"]))
+    # 敵人閃白/擊退/死亡/血條殘影
+    for e in enemies:
+        e["flash"] = max(0.0, float(e.get("flash", 0)) - ed)
+        e["kx"] = lerpf(float(e.get("kx", 0)), 0.0, 1.0 - exp(-ed * 9.0))
+        if int(e["hp"]) <= 0 and float(e.get("death_t", -1)) >= 0:
+            e["death_t"] = float(e["death_t"]) + ed
+        var disp = float(e.get("disp_hp", e["hp"]))
+        e["disp_hp"] = move_toward(disp, float(maxi(int(e["hp"]), 0)), ed * float(e["maxhp"]) * 0.85)
+    for idx in range(actor_flash.size()):
+        actor_flash[idx] = max(0.0, float(actor_flash[idx]) - ed)
+    # 轉場
     if trans_t >= 0:
         trans_t += d
-        if trans_t >= 0.58 and not trans_mid:
+        if trans_t >= trans_dur * 0.5 and not trans_mid:
             trans_mid = true
             state = trans_to
+            sfx("thump", -10, 1.15)
             if trans_to == "battle":
+                win_started = false
+                member_disp = []
+                for m in party():
+                    member_disp.append(float(m["hp"]))
                 begin_ally_turns()
             elif trans_to == "map" or trans_to == "ending":
                 play_music("bgm_town")
                 enc_cool = 2.5
+                cam_init = false
                 if not trans_pages.is_empty():
                     show_dialog(trans_pages)
-        if trans_t >= 1.15:
+        if trans_t >= trans_dur:
             trans_t = -1.0
             trans_pages = []
+    # ---- 移動：類比搖桿 + 加減速 + 碰撞滑動 ----
     hero_moving = false
+    var input_vec := Vector2.ZERO
     if trans_t < 0 and state == "map" and dialog_pages.is_empty() and overlay == "":
-        var v = joy
-        if Input.is_key_pressed(KEY_LEFT) or Input.is_key_pressed(KEY_A): v.x -= 1
-        if Input.is_key_pressed(KEY_RIGHT) or Input.is_key_pressed(KEY_D): v.x += 1
-        if Input.is_key_pressed(KEY_UP) or Input.is_key_pressed(KEY_W): v.y -= 1
-        if Input.is_key_pressed(KEY_DOWN) or Input.is_key_pressed(KEY_S): v.y += 1
-        if v.length() > 0.1:
-            if abs(v.x) > 0.15: hero_dir = sign(v.x)
-            var np = try_move(v.normalized() * 345 * d)
-            var moved = np.distance_to(hero_pos)
-            if moved > 0.5:
-                hero_moving = true
-                walk_t += d * 11.0
-                step_acc += moved
-                hero_pos = np
-                if trail.is_empty() or trail[0].distance_to(hero_pos) > 14:
-                    trail.push_front(hero_pos)
-                    if trail.size() > 160: trail.pop_back()
-                if step_acc > 460 and enc_cool <= 0:
-                    step_acc = 0
-                    if randf() < 0.4:
-                        start_battle(false)
-    cam.x = clamp(hero_pos.x - 360, 0, WORLD.x - 720)
-    cam.y = clamp(hero_pos.y - 700, 0, WORLD.y - 1280)
-    slash_t = max(0, slash_t - d)
+        input_vec = joy
+        if Input.is_key_pressed(KEY_LEFT) or Input.is_key_pressed(KEY_A): input_vec.x -= 1
+        if Input.is_key_pressed(KEY_RIGHT) or Input.is_key_pressed(KEY_D): input_vec.x += 1
+        if Input.is_key_pressed(KEY_UP) or Input.is_key_pressed(KEY_W): input_vec.y -= 1
+        if Input.is_key_pressed(KEY_DOWN) or Input.is_key_pressed(KEY_S): input_vec.y += 1
+        if input_vec.length() > 1.0:
+            input_vec = input_vec.normalized()
+        var mag = input_vec.length()
+        if mag < 0.12:
+            input_vec = Vector2.ZERO
+            mag = 0.0
+        else:
+            # 死區重映射 + 曲線：輕推慢走、推滿全速
+            var m2 = (mag - 0.12) / 0.88
+            input_vec = input_vec.normalized() * pow(m2, 1.25)
+    var target_vel = input_vec * MAX_SPEED
+    var rate = 2400.0 if input_vec != Vector2.ZERO else 3000.0
+    hero_vel = hero_vel.move_toward(target_vel, rate * d)
+    if hero_vel.length() > 6.0 and state == "map" and trans_t < 0:
+        if abs(hero_vel.x) > 42.0:
+            hero_dir = sign(hero_vel.x)
+        var before_pos = hero_pos
+        var np = try_move(hero_vel * d)
+        var moved = np.distance_to(before_pos)
+        # 撞牆時把被擋方向的速度吃掉，沿牆滑動不黏
+        if abs(np.x - before_pos.x) < abs(hero_vel.x) * d * 0.4:
+            hero_vel.x *= 0.25
+        if abs(np.y - before_pos.y) < abs(hero_vel.y) * d * 0.4:
+            hero_vel.y *= 0.25
+        hero_pos = np
+        if moved > 0.4:
+            hero_moving = true
+            var spd_ratio = clamp(hero_vel.length() / MAX_SPEED, 0.0, 1.0)
+            walk_t += d * lerpf(6.0, 13.5, spd_ratio)
+            # 腳步聲跟步伐相位同步 + 落地塵土
+            if int(walk_t / PI) != int(last_step_phase / PI):
+                step_side = not step_side
+                sfx("step1" if step_side else "step2", lerpf(-24.0, -13.0, spd_ratio), randf_range(0.92, 1.08))
+                if spd_ratio > 0.55:
+                    dust(hero_pos + Vector2(randf_range(-10, 10), 2), 2)
+            last_step_phase = walk_t
+            step_acc += moved
+            if trail.is_empty() or trail[0].distance_to(hero_pos) > 9:
+                trail.push_front(hero_pos)
+                if trail.size() > 260: trail.pop_back()
+            if step_acc > 460 and enc_cool <= 0 and dialog_pages.is_empty() and overlay == "":
+                step_acc = 0
+                if randf() < 0.4:
+                    start_battle(false)
+    else:
+        hero_vel = hero_vel.move_toward(Vector2.ZERO, 3000.0 * d)
+    # 跟隨者：沿軌跡弧長取點 + 平滑插值（不再跳格）
+    var n_party = party().size() if state != "title" and state != "create" else 0
+    while follower_pos.size() < maxi(n_party - 1, 0):
+        follower_pos.append(hero_pos)
+        follower_dir.append(1.0)
+    for j in range(follower_pos.size()):
+        var want = trail_pos(150.0 + j * 108.0)
+        var old: Vector2 = follower_pos[j]
+        var np2 = old.lerp(want, 1.0 - exp(-d * 7.0))
+        if abs(np2.x - old.x) > 0.6:
+            follower_dir[j] = sign(np2.x - old.x)
+        follower_pos[j] = np2
+    var ywant = trail_pos(92.0) + Vector2(46.0 * hero_dir, 16)
+    if yaya_pos == Vector2.ZERO:
+        yaya_pos = ywant
+    var yold = yaya_pos
+    yaya_pos = yaya_pos.lerp(ywant, 1.0 - exp(-d * 6.0))
+    if abs(yaya_pos.x - yold.x) > 0.5:
+        yaya_dir = sign(yaya_pos.x - yold.x)
+    # ---- 鏡頭：平滑跟隨 + 速度前瞻 ----
+    var cam_target = Vector2(
+        clamp(hero_pos.x + hero_vel.x * 0.16 - 360, 0, WORLD.x - 720),
+        clamp(hero_pos.y + hero_vel.y * 0.13 - 700, 0, WORLD.y - 1280))
+    if not cam_init or cam.distance_to(cam_target) > 900:
+        cam = cam_target
+        cam_init = true
+    else:
+        cam = cam.lerp(cam_target, 1.0 - exp(-d * 5.2))
+    slash_t = max(0, slash_t - ed)
     shake = max(0, shake - d)
+    trauma = max(0.0, trauma - d * 2.6)
     for f in floats:
-        f.t += d
-        f.pos.y -= 62 * d
-    floats = floats.filter(func(f): return f.t < 1.15)
+        f.t += ed
+    floats = floats.filter(func(f): return f.t < 1.05)
     queue_redraw()
 
 func _draw():
@@ -472,8 +678,18 @@ func _draw():
         draw_overlay()
     if not dialog_pages.is_empty():
         draw_dialog()
+    for p in parts:
+        var pa = 1.0 - float(p["t"]) / float(p["life"])
+        var pc: Color = p["col"]
+        draw_circle(p["pos"], float(p["size"]) * (0.5 + 0.5 * pa), Color(pc, pc.a * pa))
     for f in floats:
-        label(f.text, f.pos, 50, f.color, HORIZONTAL_ALIGNMENT_LEFT, 460, 8)
+        var ft = float(f.t)
+        var pop = 1.0 + 0.85 * exp(-ft * 11.0) * cos(ft * 22.0)
+        var base = 62.0 if f.get("big", false) else 48.0
+        var rise = 118.0 * (1.0 - pow(1.0 - clamp(ft / 0.75, 0.0, 1.0), 3.0))
+        var alpha = clamp(1.0 - max(0.0, ft - 0.72) / 0.33, 0.0, 1.0)
+        var fpos = f.pos + Vector2(0, -rise)
+        label(f.text, fpos, int(base * pop), Color(f.color, alpha), HORIZONTAL_ALIGNMENT_CENTER, 460, 8)
     if trans_t >= 0:
         draw_transition()
 
@@ -657,17 +873,21 @@ func draw_map():
                 sprite(npc_sprite(str(n["kind"])), p, 140)
                 nameplate(p + Vector2(0, -150), n["name"], 23)
             "hero":
-                var bob = abs(sin(walk_t)) * 10.0 if hero_moving else sin(t * 2.2) * 2.0
+                var spd_r = clamp(hero_vel.length() / MAX_SPEED, 0.0, 1.0)
+                var bob = abs(sin(walk_t)) * lerpf(3.0, 12.0, spd_r) if hero_moving else sin(t * 2.2) * 2.0
                 var hp = hero_pos - cam
-                # 夥伴與芽芽沿軌跡跟隨
                 for j in range(1, party().size()):
-                    var idx = mini(j * 22, trail.size() - 1)
-                    var fp = (trail[idx] if idx >= 0 else hero_pos + Vector2(-80 * j, 30 * j)) - cam
-                    sprite(member_sprite(party()[j]), fp + Vector2(0, -abs(sin(walk_t - j)) * 7.0 if hero_moving else 0), 122, Color.WHITE, hero_dir < 0)
-                var yidx = mini(13, trail.size() - 1)
-                var yp = (trail[yidx] if yidx >= 0 else hero_pos + Vector2(76, 18)) - cam
-                sprite("yaya", yp + Vector2(52, 14 - (abs(sin(walk_t * 1.4)) * 9.0 if hero_moving else 0)), 96, Color.WHITE, hero_dir < 0)
-                sprite(member_sprite(party()[0]), hp + Vector2(0, -bob), 152, Color.WHITE, hero_dir < 0)
+                    var fp = (follower_pos[j - 1] if j - 1 < follower_pos.size() else hero_pos) - cam
+                    var fbob = abs(sin(walk_t - j * 1.3)) * 8.0 * spd_r if hero_moving else sin(t * 2.0 + j) * 1.6
+                    sprite(member_sprite(party()[j]), fp + Vector2(0, -fbob), 122, Color.WHITE,
+                        (follower_dir[j - 1] if j - 1 < follower_dir.size() else hero_dir) < 0,
+                        clamp(hero_vel.x / MAX_SPEED, -1, 1) * 0.05, Vector2(1.0, 1.0 + sin(walk_t * 2.0 - j) * 0.025 * spd_r))
+                var yp = yaya_pos - cam
+                var ybob = abs(sin(walk_t * 1.55)) * 11.0 * spd_r if hero_moving else sin(t * 3.1) * 1.8
+                sprite("yaya", yp + Vector2(0, -ybob), 96, Color.WHITE, yaya_dir < 0,
+                    clamp(hero_vel.x / MAX_SPEED, -1, 1) * 0.07, Vector2(1.0, 1.0 + sin(walk_t * 3.1) * 0.035 * spd_r))
+                sprite(member_sprite(party()[0]), hp + Vector2(0, -bob), 152, Color.WHITE, hero_dir < 0,
+                    clamp(hero_vel.x / MAX_SPEED, -1, 1) * 0.06, Vector2(1.0, 1.0 + sin(walk_t * 2.0) * 0.03 * spd_r))
                 nameplate(hp + Vector2(0, -176 - bob), "%s Lv%d" % [party()[0]["name"], int(party()[0]["lv"])], 24)
     # 頂欄
     panel(Rect2(16, 16, 688, 108), Color(0.07, 0.12, 0.24, 0.92), GOLD, 20)
@@ -690,9 +910,10 @@ func draw_map():
     draw_circle(mm.position + hero_pos * sc, 6, Color.WHITE)
     draw_arc(mm.position + hero_pos * sc, 9, 0, TAU, 24, Color(0.2, 0.9, 0.4), 3)
     # 控制
-    draw_circle(Vector2(118, 1145), 74, Color(0.05, 0.1, 0.2, 0.45))
-    draw_arc(Vector2(118, 1145), 74, 0, TAU, 48, Color(1, 1, 1, 0.55), 3)
-    draw_circle(Vector2(118, 1145) + joy * 38, 34, Color(1, 1, 1, 0.85))
+    var jb = joy_base if joy_active else joy_home
+    draw_circle(jb, 74, Color(0.05, 0.1, 0.2, 0.45 if joy_active else 0.32))
+    draw_arc(jb, 74, 0, TAU, 48, Color(1, 1, 1, 0.7 if joy_active else 0.45), 3)
+    draw_circle(jb + joy * 44, 34, Color(1, 1, 1, 0.92 if joy_active else 0.7))
     add_btn(Rect2(452, 1078, 128, 92), "interact", "互動", 36, Color(0.85, 0.42, 0.16, 0.96), Color.WHITE)
     add_btn(Rect2(592, 1078, 112, 92), "town", "城鎮", 36)
     add_btn(Rect2(452, 1182, 252, 76), "wild", "野外戰鬥", 32)
@@ -700,7 +921,7 @@ func draw_map():
     add_btn(Rect2(156, 140, 132, 52), "toggle_sfx", "音效" + ("開" if sfx_on else "關"), 26)
 
 func draw_transition():
-    var p = clamp(trans_t / 1.15, 0.0, 1.0)
+    var p = clamp(trans_t / trans_dur, 0.0, 1.0)
     var cover = sin(p * PI)  # 中間最濃
     # 旋渦
     var center = Vector2(360, 600)
@@ -728,8 +949,9 @@ func draw_transition():
     var slide = clamp(1.0 - abs(p - 0.5) * 2.6, 0.0, 1.0)
     var bw = 720.0 * slide
     if bw > 40:
+        var slam = 1.0 + 0.55 * exp(-abs(p - 0.5) * 14.0)
         panel(Rect2(360 - bw / 2, 640, bw, 104), Color(0.07, 0.11, 0.26, 0.96), GOLD, 8)
-        label(trans_text, Vector2(360 - bw / 2, 708), 44, Color(1, 0.92, 0.6), HORIZONTAL_ALIGNMENT_CENTER, bw, 5)
+        label(trans_text, Vector2(360 - bw / 2, 640 + 52 + 22 * slam), int(44 * slam), Color(1, 0.92, 0.6), HORIZONTAL_ALIGNMENT_CENTER, bw, 5)
 
 func draw_gallery():
     draw_rect(Rect2(0, 0, 720, 1280), Color(0.08, 0.12, 0.22))
@@ -747,8 +969,13 @@ func draw_gallery():
 
 func draw_dialog():
     panel(Rect2(28, 820, 664, 300), NAVY, GOLD, 24)
-    wrap_label(dialog_pages[0], Vector2(56, 884), 32, CREAM, 608, 6)
-    if dialog_pages.size() > 1:
+    var page = str(dialog_pages[0])
+    var shown = page.substr(0, mini(int(dialog_chars), page.length()))
+    wrap_label(shown, Vector2(56, 884), 32, CREAM, 608, 6)
+    if dialog_typing():
+        if int(t * 3.0) % 2 == 0:
+            label("▾", Vector2(620, 1096), 30, Color(1, 0.9, 0.5))
+    elif dialog_pages.size() > 1:
         label("點一下繼續 ▶", Vector2(470, 1096), 27, Color(1, 0.9, 0.5))
     elif dialog_choices.size() > 0:
         for i in range(dialog_choices.size()):
@@ -1509,8 +1736,8 @@ func draw_battle():
     if th == "coast":
         th = "beach"
     var bg = tex.get("battle_" + th, tex.bg_battle)
-    var off = Vector2(randf_range(-7, 7), randf_range(-7, 7)) if shake > 0 else Vector2.ZERO
-    draw_texture_rect(bg, Rect2(off, Vector2(720, 1280)), false)
+    var off = shake_off()
+    draw_texture_rect(bg, Rect2(off - Vector2(24, 24), Vector2(768, 1328)), false)
     if battle_boss:
         draw_rect(Rect2(0, 0, 720, 1280), Color(0.25, 0.03, 0.1, 0.18))
     panel(Rect2(18, 18, 430, 72), Color(0.07, 0.12, 0.24, 0.85), GOLD, 20)
@@ -1519,39 +1746,67 @@ func draw_battle():
     var n = enemies.size()
     for idx in range(n):
         var e = enemies[idx]
-        if int(e["hp"]) <= 0:
+        var death = float(e.get("death_t", -1))
+        if int(e["hp"]) <= 0 and (death < 0 or death > 0.5):
             continue
         var ex = 720.0 * (idx + 1) / (n + 1) + 60
         var eh = 300.0 if e.get("boss", false) else (240.0 if n == 1 else 195.0)
-        var feet = Vector2(ex, 720) + off + Vector2(0, sin(t * 2.6 + idx) * 6)
+        var lunge: Vector2 = e.get("lunge_off", Vector2.ZERO)
+        var feet = Vector2(ex, 720) + off + lunge + Vector2(float(e.get("kx", 0)), sin(t * 2.6 + idx) * 6)
         var a = enemy_art(e)
+        if death >= 0:
+            var dp = clamp(death / 0.5, 0.0, 1.0)
+            feet += Vector2(0, dp * 46)
+            draw_monster(e["name"], a[0], a[1], feet, eh * (1.0 - dp * 0.35), e.get("boss", false), true, e.get("elite", false))
+            draw_circle(feet + Vector2(0, -eh * 0.4), eh * 0.42 * dp, Color(1, 1, 1, 0.35 * (1.0 - dp)))
+            continue
+        if idx == target_idx and not busy:
+            var ring_r = 86.0 + sin(t * 5.0) * 7.0
+            draw_arc(feet + Vector2(0, 6), ring_r, 0, TAU, 40, Color(1, 0.85, 0.25, 0.85), 5)
         draw_monster(e["name"], a[0], a[1], feet, eh, e.get("boss", false), float(e.get("flash", 0)) > 0, e.get("elite", false))
         nameplate(feet + Vector2(0, -eh - 34), e["name"], 25)
-        hpbar(feet + Vector2(-110, 14), int(e["hp"]), int(e["maxhp"]), Color(0.92, 0.32, 0.3), 220)
+        hpbar(feet + Vector2(-110, 14), int(e["hp"]), int(e["maxhp"]), Color(0.92, 0.32, 0.3), 220, float(e.get("disp_hp", e["hp"])))
         if idx == target_idx and not busy:
-            label("▼", feet + Vector2(-40, -eh - 78), 40, Color(1, 0.85, 0.25), HORIZONTAL_ALIGNMENT_CENTER, 80, 5)
+            label("▼", feet + Vector2(-40, -eh - 78 + sin(t * 5.0) * 7.0), 40, Color(1, 0.85, 0.25), HORIZONTAL_ALIGNMENT_CENTER, 80, 5)
         btns.append({"r": Rect2(feet.x - 110, feet.y - eh, 220, eh), "id": "target_%d" % idx})
     if slash_t > 0:
+        var sp = 1.0 - slash_t / 0.32
         for k in range(3):
-            draw_line(slash_pos + Vector2(-110, -120 + k * 64), slash_pos + Vector2(105, -20 + k * 64), Color(1, 1, 0.65, 0.95), 9)
-            draw_line(slash_pos + Vector2(-110, -120 + k * 64), slash_pos + Vector2(105, -20 + k * 64), Color.WHITE, 3)
+            var a0 = lerpf(-2.35, -0.35, clamp(sp * 1.25 - k * 0.09, 0.0, 1.0))
+            var rr2 = 128.0 - k * 26.0
+            draw_arc(slash_pos, rr2, a0, a0 + 1.15, 28, Color(1, 0.95, 0.6, 0.95 * (1.0 - sp)), 13 - k * 3)
+            draw_arc(slash_pos, rr2, a0, a0 + 1.15, 28, Color(1, 1, 1, 0.95 * (1.0 - sp)), 4)
     # 隊伍（左下橫列）
     var members = party()
+    while member_disp.size() < members.size():
+        member_disp.append(float(members[member_disp.size()]["hp"]))
     for idx in range(members.size()):
         var m = members[idx]
-        var feet = Vector2(92 + idx * 104, 958)
+        member_disp[idx] = move_toward(float(member_disp[idx]), float(maxi(int(m["hp"]), 0)), 0.016 * member_stats(m)["maxhp"] * 0.9)
+        var aoff: Vector2 = actor_off.get(idx, Vector2.ZERO)
+        var feet = Vector2(92 + idx * 104, 958) + aoff + off * 0.5
         var tint = Color.WHITE
         if int(m["hp"]) <= 0:
             tint = Color(0.45, 0.45, 0.5, 0.75)
-        sprite(member_sprite(m), feet, 172, tint)
+        elif float(actor_flash.get(idx, 0)) > 0:
+            tint = Color(1, 0.5, 0.5)
+        var idle_bob = sin(t * 2.6 + idx * 1.4) * 3.0 if int(m["hp"]) > 0 else 0.0
+        sprite(member_sprite(m), feet + Vector2(0, idle_bob), 172, tint)
         var s = member_stats(m)
         nameplate(feet + Vector2(0, -186), "%s Lv%d" % [m["name"], int(m["lv"])], 20)
-        hpbar(feet + Vector2(-46, 8), int(m["hp"]), s["maxhp"], Color(0.35, 0.88, 0.45), 92)
+        hpbar(feet + Vector2(-46, 8), int(m["hp"]), s["maxhp"], Color(0.35, 0.88, 0.45), 92, float(member_disp[idx]))
         label("MP %d/%d" % [int(m["mp"]), s["maxmp"]], feet + Vector2(-52, 58), 20, Color(0.75, 0.9, 1), HORIZONTAL_ALIGNMENT_CENTER, 104, 4)
         if idx == cur_ally and not busy:
-            label("▼", feet + Vector2(-40, -232), 36, Color(1, 0.85, 0.25), HORIZONTAL_ALIGNMENT_CENTER, 80, 5)
-    sprite("yaya", Vector2(648, 958), 118)
-    nameplate(Vector2(648, 812), "芽芽", 22)
+            label("▼", feet + Vector2(-40, -232 + sin(t * 5.0) * 6.0), 36, Color(1, 0.85, 0.25), HORIZONTAL_ALIGNMENT_CENTER, 80, 5)
+    var yfeet = Vector2(648, 958) + yaya_off + Vector2(0, sin(t * 3.4) * 2.5)
+    sprite("yaya", yfeet, 118)
+    nameplate(yfeet + Vector2(0, -146), "芽芽", 22)
+    if hurt_vig_t > 0:
+        var va = clamp(hurt_vig_t / 0.45, 0.0, 1.0) * 0.32
+        draw_rect(Rect2(0, 0, 720, 90), Color(0.85, 0.1, 0.1, va))
+        draw_rect(Rect2(0, 1190, 720, 90), Color(0.85, 0.1, 0.1, va))
+        draw_rect(Rect2(0, 0, 60, 1280), Color(0.85, 0.1, 0.1, va * 0.8))
+        draw_rect(Rect2(660, 0, 60, 1280), Color(0.85, 0.1, 0.1, va * 0.8))
     # 訊息＋指令
     panel(Rect2(20, 1022, 680, 70), NAVY, GOLD, 20)
     wrap_label(log_text, Vector2(42, 1068), 29, CREAM, 640, 2)
@@ -1620,6 +1875,10 @@ func make_enemy(key: String) -> Dictionary:
     e["maxhp"] = int(base["hp"])
     e["hp"] = int(base["hp"])
     e["flash"] = 0.0
+    e["kx"] = 0.0
+    e["lunge_off"] = Vector2.ZERO
+    e["death_t"] = -1.0
+    e["disp_hp"] = float(base["hp"])
     e["boss"] = base.has("boss")
     e["elite"] = base.get("art", {}).get("elite", 0) == 1 if base.get("art") is Dictionary else false
     if key == "demon":
@@ -1693,39 +1952,95 @@ func calc_damage(atk: float, defv: float, powv: float, elem_a: String, elem_d: S
         dmg *= 1.7
     return [maxi(1, int(round(dmg))), crit]
 
-func hit_enemy(idx: int, dmg: int, crit: bool, who: String):
+func hit_enemy(idx: int, dmg: int, crit: bool, who: String, magic := false):
     var e = enemies[idx]
     e["hp"] = int(e["hp"]) - dmg
-    e["flash"] = 0.4
-    slash_t = 0.35
-    slash_pos = enemy_pos(idx)
-    shake = 0.25
-    sfx("hit")
-    add_float(("暴擊 " if crit else "") + "-%d" % dmg, enemy_pos(idx) + Vector2(-70, -190), Color(1, 0.85, 0.2) if crit else Color.WHITE)
+    e["flash"] = 0.22
+    e["kx"] = 64.0 if crit else 38.0
+    slash_t = 0.32
+    slash_pos = enemy_pos(idx) + Vector2(0, 40)
+    add_trauma(0.62 if crit else 0.38)
+    hitstop_t = 0.085 if crit else 0.05
+    sfx("thump", -3, randf_range(0.92, 1.05))
+    sfx("hit", -6, randf_range(0.95, 1.1))
+    if crit:
+        sfx("crit", -5)
+    burst(enemy_pos(idx) + Vector2(0, 30), Color(1, 0.85, 0.35) if crit else Color(1, 0.97, 0.85), 26 if crit else 15, 380 if crit else 280, 8, 620, 0.5)
+    if magic:
+        burst(enemy_pos(idx) + Vector2(0, 30), Color(0.65, 0.8, 1), 18, 240, 9, -120, 0.7)
+    if int(e["hp"]) <= 0 and float(e.get("death_t", -1)) < 0:
+        e["death_t"] = 0.0
+        burst(enemy_pos(idx) + Vector2(0, 40), Color(1, 1, 1, 0.9), 30, 320, 9, 300, 0.8)
+        sfx("pop", -4, 0.7)
+    add_float(("暴擊 " if crit else "") + "-%d" % dmg, enemy_pos(idx) + Vector2(0, -190), Color(1, 0.85, 0.2) if crit else Color.WHITE, crit)
     log_text = "%s！%s 受到 %d 傷害" % [who, e["name"], dmg]
 
-func ally_attack(powv: float, elem: String, who: String, all := false, magic := false):
+func tween_off(getter: Callable, setter: Callable, to: Vector2, dur: float, ease_pow := 2.0):
+    var from: Vector2 = getter.call()
+    var el := 0.0
+    while el < dur:
+        await get_tree().process_frame
+        el += get_process_delta_time()
+        var p = clamp(el / dur, 0.0, 1.0)
+        var e = 1.0 - pow(1.0 - p, ease_pow)
+        setter.call(from.lerp(to, e))
+    setter.call(to)
+
+func ally_attack(powv: float, elem: String, who: String, all := false, magic := false, force_crit := false):
     if cur_ally < 0 or alive_enemies().is_empty() or trans_t >= 0:
         return
-    sfx("attack")
-    var m = party()[cur_ally]
-    var s = member_stats(m)
-    var atk = float(s["mag"] if magic else s["atk"])
+    var _t0 = Time.get_ticks_msec()
+    var actor = cur_ally
+    var m = party()[actor]
+    var st = member_stats(m)
+    var atk = float(st["mag"] if magic else st["atk"])
     var crit_ch = 0.25 if m["cls"] == "thief" else 0.1
+    var targets: Array = []
     if all:
         for idx in range(enemies.size()):
             if int(enemies[idx]["hp"]) > 0:
-                var r = calc_damage(atk, float(enemies[idx]["def"]), powv, elem, str(enemies[idx].get("elem", "")), crit_ch)
-                hit_enemy(idx, r[0], r[1], who)
+                targets.append(idx)
     else:
         if target_idx >= enemies.size() or int(enemies[target_idx]["hp"]) <= 0:
             target_idx = enemies.find(alive_enemies()[0])
-        var r = calc_damage(atk, float(enemies[target_idx]["def"]), powv, elem, str(enemies[target_idx].get("elem", "")), crit_ch)
-        hit_enemy(target_idx, r[0], r[1], who)
+        targets = [target_idx]
+    var home := Vector2.ZERO
+    if magic:
+        # 施法：上浮蓄力 -> 光球飛向目標 -> 爆發
+        sfx("magic", -6)
+        await tween_off(func(): return actor_off.get(actor, Vector2.ZERO),
+            func(v): actor_off[actor] = v, Vector2(0, -34), 0.2, 2.0)
+        burst(Vector2(92 + actor * 104, 830), Color(0.7, 0.85, 1), 16, 150, 8, -260, 0.6)
+        await get_tree().create_timer(0.1).timeout
+        sfx("whoosh", -6, 1.35)
+        for idx in targets:
+            var r = calc_damage(atk, float(enemies[idx]["def"]), powv, elem, str(enemies[idx].get("elem", "")), 1.0 if force_crit else crit_ch)
+            hit_enemy(idx, r[0], r[1], who, true)
+        await get_tree().create_timer(0.16).timeout
+        await tween_off(func(): return actor_off.get(actor, Vector2.ZERO),
+            func(v): actor_off[actor] = v, home, 0.2, 2.0)
+        last_attack_dur = (Time.get_ticks_msec() - _t0) / 1000.0
+    else:
+        # 普攻/物理技：後撤蓄力 -> 突進揮砍 -> 命中頓幀 -> 回位（總約0.7s）
+        var tp = enemy_pos(targets[0])
+        var feet_home = Vector2(92 + actor * 104, 958)
+        await tween_off(func(): return actor_off.get(actor, Vector2.ZERO),
+            func(v): actor_off[actor] = v, Vector2(-26, 6), 0.13, 2.0)
+        sfx("whoosh", -5, randf_range(1.0, 1.12))
+        var dash_to = (tp + Vector2(-150, 130)) - feet_home
+        await tween_off(func(): return actor_off.get(actor, Vector2.ZERO),
+            func(v): actor_off[actor] = v, dash_to, 0.15, 1.4)
+        for idx in targets:
+            var r = calc_damage(atk, float(enemies[idx]["def"]), powv, elem, str(enemies[idx].get("elem", "")), 1.0 if force_crit else crit_ch)
+            hit_enemy(idx, r[0], r[1], who)
+        await get_tree().create_timer(0.15).timeout
+        await tween_off(func(): return actor_off.get(actor, Vector2.ZERO),
+            func(v): actor_off[actor] = v, home, 0.24, 2.2)
+        last_attack_dur = (Time.get_ticks_msec() - _t0) / 1000.0
 
 func after_ally_action():
     busy = true
-    await get_tree().create_timer(0.75).timeout
+    await get_tree().create_timer(0.22).timeout
     busy = false
     if alive_enemies().is_empty():
         battle_win()
@@ -1733,23 +2048,31 @@ func after_ally_action():
     next_ally()
 
 func do_attack():
-    ally_attack(1.0, str(party()[cur_ally]["elem"]), party()[cur_ally]["name"] + " 攻擊")
+    if busy or cur_ally < 0:
+        return
+    busy = true
+    await ally_attack(1.0, str(party()[cur_ally]["elem"]), party()[cur_ally]["name"] + " 攻擊")
     after_ally_action()
 
 func do_skill(sid: String):
+    if busy or cur_ally < 0:
+        return
     var m = party()[cur_ally]
     var sk = D["SK"][sid]
     if int(m["mp"]) < int(sk["mp"]):
         log_text = "MP 不足！"
         sfx("hurt")
         return
+    busy = true
     m["mp"] = int(m["mp"]) - int(sk["mp"])
     var s = member_stats(m)
     match sk["type"]:
         "phys", "mag":
             var hits = int(sk.get("hits", 1))
             for h in range(hits):
-                ally_attack(float(sk["pow"]), str(sk.get("elem", m["elem"])), "%s %s" % [m["name"], sk["n"]], sk["tgt"] == "all", sk["type"] == "mag")
+                await ally_attack(float(sk["pow"]), str(sk.get("elem", m["elem"])), "%s %s" % [m["name"], sk["n"]], sk["tgt"] == "all", sk["type"] == "mag")
+                if h < hits - 1:
+                    await get_tree().create_timer(0.08).timeout
             if sk.has("steal") and randf() < 0.6:
                 var g = randi_range(10, 30 + stage() * 10)
                 G["gold"] = int(G["gold"]) + g
@@ -1769,7 +2092,9 @@ func do_skill(sid: String):
                         target = mm
                 target["hp"] = mini(member_stats(target)["maxhp"], int(target["hp"]) + amount)
                 log_text = "%s %s！%s 回復 %d" % [m["name"], sk["n"], target["name"], amount]
-            add_float("+" + str(amount), Vector2(180, 700), Color(0.5, 1, 0.6))
+            add_float("+" + str(amount), Vector2(240, 700), Color(0.5, 1, 0.6), true)
+            for j in range(party().size()):
+                burst(Vector2(92 + j * 104, 900), Color(0.55, 1, 0.65), 12, 130, 8, -320, 0.8)
         "revive":
             sfx("heal")
             var revived = false
@@ -1788,11 +2113,16 @@ func do_skill(sid: String):
     after_ally_action()
 
 func do_item(id: String):
+    if busy or cur_ally < 0:
+        return
+    busy = true
     var it = D["IT"][id]
     if int(G["items"].get(id, 0)) <= 0:
+        busy = false
         return
     G["items"][id] = int(G["items"][id]) - 1
     sfx("heal")
+    burst(Vector2(92 + cur_ally * 104, 880), Color(0.55, 1, 0.65), 16, 150, 8, -300, 0.8)
     if id == "elixir":
         for mm in party():
             var s = member_stats(mm)
@@ -1810,6 +2140,7 @@ func do_item(id: String):
         if not revived:
             log_text = "沒有倒下的夥伴，羽毛先收好…"
             G["items"][id] = int(G["items"][id]) + 1
+            busy = false
             return
     else:
         var target = party()[cur_ally]
@@ -1850,13 +2181,16 @@ func open_quiz():
     battle_menu = "quiz"
 
 func answer_quiz(idx: int):
+    if busy or cur_ally < 0:
+        return
+    busy = true
     var m = party()[cur_ally]
     battle_menu = "main"
     if quiz_cur["opts"][idx] == quiz_cur["answer"]:
         quiz_streak += 1
         sfx("quiz")
         log_text = "答對了！%s" % quiz_cur["explain"]
-        ally_attack(2.3, "light", m["name"] + " 考題暴擊")
+        await ally_attack(2.3, "light", m["name"] + " 考題暴擊", false, true, true)
         if quiz_streak >= 5:
             quiz_streak = 0
             var treasures = ["tw", "twm", "twb", "twd", "ts", "ta", "th", "tb"]
@@ -1883,13 +2217,19 @@ func yaya_assist():
         var e = alive[randi() % alive.size()]
         var idx = enemies.find(e)
         var dmg = randi_range(6, 12) + stage() * 3 + bond / 10
+        sfx("whoosh", -8, 1.5)
+        var yto = (enemy_pos(idx) + Vector2(-120, 150)) - Vector2(648, 958)
+        await tween_off(func(): return yaya_off, func(v): yaya_off = v, yto, 0.16, 1.4)
         hit_enemy(idx, dmg, false, "芽芽撲咬")
-        add_float("汪！", Vector2(600, 760), Color(1, 0.8, 0.5))
+        add_float("汪！", Vector2(600, 740), Color(1, 0.8, 0.5), true)
+        await get_tree().create_timer(0.12).timeout
+        await tween_off(func(): return yaya_off, func(v): yaya_off = v, Vector2.ZERO, 0.22, 2.2)
     elif roll < 0.8:
         var g = randi_range(8, 25 + stage() * 8)
         G["gold"] = int(G["gold"]) + g
         log_text = "芽芽在草叢裡找到 %d G！" % g
-        add_float("+%dG" % g, Vector2(580, 760), Color(1, 0.9, 0.4))
+        add_float("+%dG" % g, Vector2(600, 740), Color(1, 0.9, 0.4), true)
+        burst(Vector2(648, 880), Color(1, 0.88, 0.35), 14, 170, 7, -200, 0.7)
         sfx("coin")
     else:
         for mm in party():
@@ -1899,11 +2239,31 @@ func yaya_assist():
         sfx("heal")
     G["bond"] = bond + 1
 
+func hurt_member(tidx: int, dmg: int, crit: bool):
+    var m = party()[tidx]
+    m["hp"] = int(m["hp"]) - dmg
+    actor_flash[tidx] = 0.3
+    actor_off[tidx] = Vector2(-16, 20)
+    hurt_vig_t = 0.45
+    add_trauma(0.55 if crit else 0.4)
+    hitstop_t = max(hitstop_t, 0.07 if crit else 0.045)
+    sfx("thump", -5, 0.85)
+    sfx("hurt", -8, randf_range(0.95, 1.05))
+    burst(Vector2(92 + tidx * 104, 880), Color(1, 0.55, 0.5), 14, 260, 7, 560, 0.45)
+    add_float("-%d" % dmg, Vector2(92 + tidx * 104, 740), Color(1, 0.45, 0.45), crit)
+    # 受擊後彈回（非同步，不擋流程）
+    _spring_back(tidx)
+
+func _spring_back(tidx: int):
+    await get_tree().create_timer(0.09).timeout
+    await tween_off(func(): return actor_off.get(tidx, Vector2.ZERO),
+        func(v): actor_off[tidx] = v, Vector2.ZERO, 0.28, 2.6)
+
 func enemy_turn():
     busy = true
-    await get_tree().create_timer(0.55).timeout
-    yaya_assist()
-    await get_tree().create_timer(0.55).timeout
+    await get_tree().create_timer(0.4).timeout
+    await yaya_assist()
+    await get_tree().create_timer(0.25).timeout
     if alive_enemies().is_empty():
         busy = false
         battle_win()
@@ -1918,42 +2278,63 @@ func enemy_turn():
                 break
             var tidx = targets[randi() % targets.size()]
             var m = party()[tidx]
-            var s = member_stats(m)
-            var defv = float(s["def"]) * (1.5 if int(m.get("buff_def", 0)) > 0 else 1.0)
+            var st = member_stats(m)
+            var defv = float(st["def"]) * (1.5 if int(m.get("buff_def", 0)) > 0 else 1.0)
             var skill = null
             if e.has("sk"):
                 for pair in e["sk"]:
                     if randf() < float(pair[0]):
                         skill = pair[1]
                         break
+            var eidx = enemies.find(e)
             if skill != null and skill["type"] == "heal":
                 e["hp"] = mini(int(e["maxhp"]), int(e["hp"]) + 120)
                 log_text = "%s %s，回復了！" % [e["name"], skill["n"]]
+                sfx("heal", -6)
+                burst(enemy_pos(eidx) + Vector2(0, 60), Color(0.55, 1, 0.65), 16, 140, 8, -300, 0.8)
+                add_float("+120", enemy_pos(eidx) + Vector2(0, -160), Color(0.5, 1, 0.6), true)
+                await get_tree().create_timer(0.55).timeout
             elif skill != null and skill["tgt"] == "all":
+                log_text = "%s %s！" % [e["name"], skill["n"]]
+                sfx("magic", -5, 0.85)
+                await tween_off(func(): return e.get("lunge_off", Vector2.ZERO),
+                    func(v): e["lunge_off"] = v, Vector2(0, -56), 0.24, 2.0)
+                add_trauma(0.7)
+                sfx("thump", -2, 0.75)
                 for ti in alive_party():
                     var mm = party()[ti]
                     var r = calc_damage(float(e["mag"] if skill["type"] == "mag" else e["atk"]), float(member_stats(mm)["def"]), float(skill["pow"]), str(skill.get("elem", e.get("elem", ""))), str(mm["elem"]), 0.05)
-                    mm["hp"] = int(mm["hp"]) - r[0]
-                shake = 0.35
-                sfx("hurt")
+                    hurt_member(ti, r[0], r[1])
                 log_text = "%s %s！全員受傷" % [e["name"], skill["n"]]
+                await get_tree().create_timer(0.2).timeout
+                await tween_off(func(): return e.get("lunge_off", Vector2.ZERO),
+                    func(v): e["lunge_off"] = v, Vector2.ZERO, 0.26, 2.2)
             else:
                 var powv = float(skill["pow"]) if skill != null else 1.0
                 var atk = float(e["mag"] if skill != null and skill["type"] == "mag" else e["atk"])
                 var r = calc_damage(atk, defv, powv, str(e.get("elem", "")), str(m["elem"]), 0.06)
                 var dmg = r[0]
-                # 芽芽擋招
+                # 前搖後撤 -> 撲向目標 -> 命中 -> 回位
+                await tween_off(func(): return e.get("lunge_off", Vector2.ZERO),
+                    func(v): e["lunge_off"] = v, Vector2(24, -14), 0.16, 2.0)
+                sfx("whoosh", -7, 0.85)
+                var eto = (Vector2(92 + tidx * 104, 958) + Vector2(86, -190)) - Vector2(720.0 * (eidx + 1) / (enemies.size() + 1) + 60, 720)
+                await tween_off(func(): return e.get("lunge_off", Vector2.ZERO),
+                    func(v): e["lunge_off"] = v, eto, 0.17, 1.4)
                 if tidx == 0 and randf() < 0.18:
                     dmg = maxi(1, dmg / 3)
                     log_text = "芽芽擋下了攻擊！%s 只受 %d 傷害" % [m["name"], dmg]
                     sfx("bark")
+                    await tween_off(func(): return yaya_off, func(v): yaya_off = v, Vector2(-430, -30), 0.12, 1.4)
+                    hurt_member(tidx, dmg, false)
+                    await tween_off(func(): return yaya_off, func(v): yaya_off = v, Vector2.ZERO, 0.24, 2.2)
                 else:
                     log_text = "%s %s！%s 受到 %d 傷害" % [e["name"], skill["n"] if skill != null else "攻擊", m["name"], dmg]
-                m["hp"] = int(m["hp"]) - dmg
-                shake = 0.3
-                sfx("hurt")
-                add_float("-%d" % dmg, Vector2(92 + tidx * 104 - 30, 760), Color(1, 0.45, 0.45))
-            await get_tree().create_timer(0.7).timeout
+                    hurt_member(tidx, dmg, r[1])
+                await get_tree().create_timer(0.16).timeout
+                await tween_off(func(): return e.get("lunge_off", Vector2.ZERO),
+                    func(v): e["lunge_off"] = v, Vector2.ZERO, 0.26, 2.2)
+            await get_tree().create_timer(0.14).timeout
             if alive_party().is_empty():
                 busy = false
                 battle_lose()
@@ -1979,9 +2360,10 @@ func gain_exp(m: Dictionary, amount: int) -> Array:
     return msgs
 
 func battle_win():
-    if state != "battle" or trans_t >= 0:
+    if state != "battle" or trans_t >= 0 or win_started:
         return
-    busy = false
+    win_started = true
+    busy = true
     cur_ally = -1
     var total_exp = 0
     var total_gold = 0
@@ -2007,11 +2389,22 @@ func battle_win():
     for m in party():
         if int(m["hp"]) > 0:
             level_msgs += gain_exp(m, total_exp)
+    # 勝利慶祝：彩帶 + 經驗/金幣跳字 + 升級光柱
+    sfx("win", -3)
+    for k in range(3):
+        burst(Vector2(140 + k * 220, 420), [Color(1, 0.85, 0.3), Color(0.5, 0.9, 1), Color(1, 0.6, 0.75)][k], 34, 420, 8, 640, 1.0)
+    add_float("+%d EXP" % total_exp, Vector2(360, 560), Color(0.65, 0.95, 1), true)
+    add_float("+%d G" % total_gold, Vector2(360, 640), Color(1, 0.9, 0.4), true)
+    log_text = "勝利！獲得 %d 經驗、%d G" % [total_exp, total_gold]
     if not level_msgs.is_empty():
-        sfx("levelup")
+        await get_tree().create_timer(0.45).timeout
+        sfx("levelup", -3)
+        for j in range(party().size()):
+            burst(Vector2(92 + j * 104, 900), Color(1, 0.88, 0.35), 26, 190, 9, -460, 1.0)
+            add_float("LEVEL UP!", Vector2(92 + j * 104, 720), Color(1, 0.88, 0.3), true)
         pages.append("\n".join(level_msgs))
-    else:
-        sfx("win")
+    await get_tree().create_timer(0.85).timeout
+    busy = false
     var was_boss = battle_boss
     var i = battle_stage
     if was_boss:
@@ -2226,6 +2619,7 @@ func _unhandled_input(ev):
     if released:
         joy_active = false
         joy = Vector2.ZERO
+        joy_base = joy_home
         return
     if not pressed:
         return
@@ -2260,22 +2654,26 @@ func _unhandled_input(ev):
             return
         dialog_next()
         return
-    # 搖桿
-    if state == "map" and overlay == "" and pos.distance_to(Vector2(118, 1145)) < 110:
-        joy_active = true
-        update_joy(pos)
-        return
+    # 按鈕優先（右側/上方），其餘左下區為浮動搖桿：按哪裡哪裡就是中心
     for i in range(btns.size() - 1, -1, -1):
         var b = btns[i]
         if b["r"].has_point(pos):
+            btn_press = {"id": b["id"], "t": 0.0}
             on_button(b["id"])
             return
+    if state == "map" and overlay == "" and pos.x < 430 and pos.y > 720:
+        joy_active = true
+        joy_base = pos
+        update_joy(pos)
+        return
 
 func update_joy(pos: Vector2):
-    var v = pos - Vector2(118, 1145)
-    if v.length() > 70:
-        v = v.normalized() * 70
-    joy = v / 70.0
+    var v = pos - joy_base
+    if v.length() > 84:
+        # 拖太遠時底座跟著滑，搖桿永遠跟手
+        joy_base += v.normalized() * (v.length() - 84)
+        v = v.normalized() * 84
+    joy = v / 84.0
 
 func on_button(id: String):
     if id == "toggle_music":
@@ -2292,7 +2690,8 @@ func on_button(id: String):
         if sfx_on:
             sfx("coin")
         return
-    sfx("click")
+    sfx("click", -6, randf_range(0.96, 1.06))
+    sfx("pop", -14, randf_range(0.95, 1.1))
     if id == "new":
         state = "create"
     elif id == "continue":
@@ -2402,7 +2801,11 @@ func on_button(id: String):
         if dest <= int(G["unlocked"]):
             G["stage"] = dest
             hero_pos = SPAWN
+            hero_vel = Vector2.ZERO
+            cam_init = false
             trail = []
+            follower_pos = []
+            yaya_pos = Vector2.ZERO
             overlay = ""
             var c = city(dest)
             save_game(true)
@@ -2427,6 +2830,8 @@ func on_button(id: String):
         if battle_boss:
             log_text = "頭目戰不能逃跑！"
         elif randf() < 0.75:
+            sfx("whoosh", -4, 1.2)
+            dust(Vector2(300, 950), 14)
             begin_transition("map", "成功逃跑！", ["成功逃跑了！芽芽跑得比誰都快。"])
         else:
             log_text = "逃跑失敗！"
@@ -2506,6 +2911,46 @@ func qc():
     await get_tree().create_timer(0.4).timeout
     await shot("qc-map-boss.png")
     hero_pos = SPAWN
+    # ---- 手感量測：加速/煞停/鏡頭延遲 ----
+    dialog_pages = []
+    enc_cool = 999.0
+    hero_vel = Vector2.ZERO
+    cam_init = false
+    await get_tree().create_timer(0.3).timeout
+    var feel_start = hero_pos
+    var t90 := -1.0
+    var tick0 = Time.get_ticks_msec()
+    joy = Vector2(0, -1)
+    while Time.get_ticks_msec() - tick0 < 1000:
+        await get_tree().process_frame
+        if t90 < 0 and hero_vel.length() >= MAX_SPEED * 0.9:
+            t90 = (Time.get_ticks_msec() - tick0) / 1000.0
+    var cam_lag = abs((hero_pos.y - 700) - cam.y)
+    print("FEEL accel_t90=", snapped(t90, 2), "s speed=", snapped(hero_vel.length(), 1), " dist1s=", snapped(feel_start.distance_to(hero_pos), 1), " cam_lag=", snapped(cam_lag, 1), " fps=", Engine.get_frames_per_second())
+    await shot("qc-move.png")
+    joy = Vector2.ZERO
+    var stop_start = hero_pos
+    tick0 = Time.get_ticks_msec()
+    while hero_vel.length() > 8.0 and Time.get_ticks_msec() - tick0 < 1000:
+        await get_tree().process_frame
+    print("FEEL stop_time=", snapped((Time.get_ticks_msec() - tick0) / 1000.0, 2), "s stop_dist=", snapped(stop_start.distance_to(hero_pos), 1))
+    # 類比半推速度
+    hero_pos = SPAWN
+    hero_vel = Vector2.ZERO
+    cam_init = false
+    joy = Vector2(0, -0.5)
+    await get_tree().create_timer(0.8).timeout
+    print("FEEL half_tilt_speed=", snapped(hero_vel.length(), 1), " (full=", MAX_SPEED, ")")
+    joy = Vector2.ZERO
+    hero_pos = SPAWN
+    hero_vel = Vector2.ZERO
+    # 對話打字機截圖
+    show_dialog(["芽芽：主人，核心手感打磨中，移動要跟手、打擊要有頓幀汪！這段文字會一個字一個字跳出來，點一下可以跳過。"])
+    await get_tree().create_timer(0.45).timeout
+    await shot("qc-dialog-typing.png")
+    print("FEEL dialog_chars=", int(dialog_chars), "/", str(dialog_pages[0]).length())
+    dialog_pages = []
+    enc_cool = 0.0
     # 怪物多樣性
     state = "gallery"
     await get_tree().create_timer(0.4).timeout
@@ -2534,7 +2979,13 @@ func qc():
     print("QC after transition state=", state)
     for e in enemies:
         e["hp"] = 1
+    var atk_t0 = Time.get_ticks_msec()
     do_attack()
+    await get_tree().create_timer(0.34).timeout
+    await shot("qc-impact.png")
+    while busy:
+        await get_tree().create_timer(0.05).timeout
+    print("FEEL attack_anim=", snapped(last_attack_dur, 2), "s attack_total_incl_win=", snapped((Time.get_ticks_msec() - atk_t0) / 1000.0, 2), "s state=", state)
     await get_tree().create_timer(1.2).timeout
     if state == "battle":
         do_attack()
