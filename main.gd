@@ -3,7 +3,21 @@ extends Node2D
 # 資料 data.json 由原版 index.html 程式抽出（站點/NPC/題庫/怪物/魔王/裝備不刪減）
 var font: Font
 var D := {}
-var tex := {}
+var tex := {}  # 紋理 LRU 快取（按需載入，見 get_tex；舊版 _ready 全載 105 張約 83MB VRAM 會被 iOS 殺）
+var tex_lru: Array = []
+var tex_exists := {}
+var tex_placeholder: Texture2D
+const TEX_CACHE_MAX := 34
+var tex_peak_count := 0
+var tex_peak_vram := 0.0
+var fx: Array = []
+var fx_peak := 0
+var parts_pool: Array = []
+var parts_peak := 0
+const PARTS_MAX := 300
+const FX_MAX := 40
+var autosave_t := 0.0
+var save_peek := {}
 var state := "title"  # title/create/map/battle/ending
 var overlay := ""     # town/shop/gear/travel/party/help
 var t := 0.0
@@ -14,8 +28,6 @@ var dialog_cb := ""
 var dialog_ctx := {}
 var floats: Array = []
 var shake := 0.0
-var slash_t := 0.0
-var slash_pos := Vector2.ZERO
 var busy := false
 var log_text := ""
 var music_name := ""
@@ -73,6 +85,8 @@ var trans_dur := 1.15
 var sfx_pool: Array = []
 var sfx_idx := 0
 var sfx_cache := {}
+var sfx_lru: Array = []
+const SFX_CACHE_MAX := 20
 var obs_cache: Array = []
 var obs_stage := -1
 const MAX_SPEED := 368.0
@@ -115,42 +129,141 @@ func _ready():
     randomize()
     font = load("res://font.ttf")
     var f = FileAccess.open("res://data.json", FileAccess.READ)
-    D = JSON.parse_string(f.get_as_text())
-    for n in ["bg_title", "bg_map", "bg_battle"]:
-        tex[n] = load("res://assets/%s.jpg" % n)
-    for th in ["beach", "city", "farm", "lake", "mount", "forest", "old", "coast"]:
-        tex["map_" + th] = load("res://assets/map_%s.jpg" % th)
-    for th in ["beach", "city", "farm", "lake", "mount", "forest", "old", "dark"]:
-        tex["battle_" + th] = load("res://assets/battle_%s.jpg" % th)
-    tex["hero"] = load("res://assets/hero2.png")
-    tex["yaya"] = load("res://assets/yaya2.png")
-    tex["monster"] = load("res://assets/monster2.png")
-    tex["grandma"] = load("res://assets/npc_grandma.png")
-    tex["elder"] = load("res://assets/npc_elder.png")
-    for g in ["m", "f"]:
-        for cls in ["hero", "knight", "mage", "priest", "thief", "hunter"]:
-            tex["hero_%s_%s" % [g, cls]] = load("res://assets/hero_%s_%s.png" % [g, cls])
-    for cid in ["barn", "yun", "lina", "shadow", "fei"]:
-        tex["char_" + cid] = load("res://assets/char_%s.png" % cid)
-    for nk in ["influ", "mayor", "star", "joke", "gossip", "granny", "elder", "taxi", "teacher", "scam", "fortune", "guru", "ring", "lotto", "pres"]:
-        tex["npc_" + nk] = load("res://assets/npc_%s.png" % nk)
-    for mk in ["turkeyrice", "onion", "fish", "shrimp", "bowl", "bun", "cup", "fruit", "sheep", "monkey", "lantern", "zombie", "tower", "turtle", "dragon", "demon", "trotter", "wind", "box", "disc", "sausage", "lion", "tree", "train", "jar", "puppet", "chip", "plane", "tetra", "umbrella", "duck", "rock"]:
-        tex["mon_" + mk] = load("res://assets/mon_%s.png" % mk)
-    for pn in ["house1", "shophouse", "farmhouse", "cityhouse", "stall1", "stall2", "banyan", "palm", "sakura", "pine", "bamboo", "rock", "pond", "temple", "lighthouse", "lantern", "gate", "mill"]:
-        tex["prop_" + pn] = load("res://assets/prop_%s.png" % pn)
+    if f:
+        var parsed = JSON.parse_string(f.get_as_text())
+        if typeof(parsed) == TYPE_DICTIONARY:
+            D = parsed
     for k in range(10):
         var p := AudioStreamPlayer.new()
         add_child(p)
         sfx_pool.append(p)
+    peek_save()
+    get_tex("bg_title")  # 只先載標題圖，其餘全部按需載入
     play_music("bgm_title")
-    if "--qc" in OS.get_cmdline_user_args():
+    var args = OS.get_cmdline_user_args()
+    if "--qc-fx" in args:
+        qc_fx()
+    elif "--qc-mem" in args:
+        qc_mem()
+    elif "--qc" in args:
         qc()
+
+# ---------- 紋理按需載入 + LRU + 場景釋放（防 iOS WebGL 記憶體閃退） ----------
+func tex_path(key: String) -> String:
+    match key:
+        "hero": return "res://assets/hero2.png"
+        "yaya": return "res://assets/yaya2.png"
+        "monster": return "res://assets/monster2.png"
+        "grandma": return "res://assets/npc_grandma.png"
+        "elder": return "res://assets/npc_elder.png"
+    if key.begins_with("bg_") or key.begins_with("map_") or key.begins_with("battle_"):
+        return "res://assets/%s.jpg" % key
+    if key.begins_with("hero_") or key.begins_with("char_") or key.begins_with("npc_") or key.begins_with("mon_") or key.begins_with("prop_"):
+        return "res://assets/%s.png" % key
+    return ""
+
+func has_tex_file(key: String) -> bool:
+    if not tex_exists.has(key):
+        var path = tex_path(key)
+        tex_exists[key] = path != "" and ResourceLoader.exists(path)
+    return tex_exists[key]
+
+func is_tex_pinned(key: String) -> bool:
+    if key == "yaya" or key == "hero":
+        return true
+    if state in ["title", "create", "ending"] and key == "bg_title":
+        return true
+    if state == "create" and key == "hero_%s_%s" % [create_gender, create_cls]:
+        return true
+    for m in party():
+        if key == member_sprite(m):
+            return true
+    if state == "map" and not D.is_empty():
+        if key == "map_" + str(city(stage())["th"]) or key == "bg_map":
+            return true
+        var c = city(stage())
+        var boss_shape = "demon" if stage() == 16 or c["boss"] == null else str(c["boss"][1])
+        var boss_nm = "魔王 撒旦諾斯" if stage() == 16 or c["boss"] == null else str(c["boss"][0])
+        if key == "mon_" + monster_tex_key(boss_nm, boss_shape):
+            return true
+    if state == "battle" or trans_to == "battle":
+        if key.begins_with("battle_") or key == "bg_battle":
+            return true
+        for e in enemies:
+            var a = enemy_art(e)
+            if key == "mon_" + monster_tex_key(str(e.get("name", "")), str(a[0])):
+                return true
+    return false
+
+func tex_est_vram() -> float:
+    var total := 0.0
+    for key in tex:
+        var tx: Texture2D = tex[key]
+        if tx == null:
+            continue
+        # 背景圖 VRAM 壓縮（ETC2/S3TC 約 0.5 byte/px），精靈未壓縮 RGBA 4 byte/px
+        var bpp = 0.5 if (key.begins_with("bg_") or key.begins_with("map_") or key.begins_with("battle_")) else 4.0
+        total += float(tx.get_width() * tx.get_height()) * bpp / 1048576.0
+    return total
+
+func evict_tex(aggressive := false):
+    var i := 0
+    while i < tex_lru.size() and (aggressive or tex.size() > TEX_CACHE_MAX):
+        var key = tex_lru[i]
+        if is_tex_pinned(key):
+            i += 1
+            continue
+        tex_lru.remove_at(i)
+        tex.erase(key)  # CACHE_MODE_IGNORE 載入，釋放參照即釋放 VRAM
+    tex_peak_count = maxi(tex_peak_count, tex.size())
+    tex_peak_vram = maxf(tex_peak_vram, tex_est_vram())
+
+func get_tex(key: String) -> Texture2D:
+    if tex.has(key):
+        if tex_lru.is_empty() or tex_lru[tex_lru.size() - 1] != key:
+            tex_lru.erase(key)
+            tex_lru.append(key)
+        return tex[key]
+    var tx: Texture2D = null
+    if has_tex_file(key):
+        tx = ResourceLoader.load(tex_path(key), "Texture2D", ResourceLoader.CACHE_MODE_IGNORE)
+    if tx == null:
+        push_warning("get_tex missing: " + key)
+        if tex_placeholder == null:
+            var img = Image.create(4, 4, false, Image.FORMAT_RGBA8)
+            img.fill(Color(0.55, 0.5, 0.65, 0.6))
+            tex_placeholder = ImageTexture.create_from_image(img)
+        return tex_placeholder
+    tex[key] = tx
+    tex_lru.append(key)
+    evict_tex(false)
+    return tx
+
+func trim_tex_cache():
+    evict_tex(true)
+
+func monster_tex_key(name: String, shape: String) -> String:
+    var smap = {"fish": "fish", "flyfish": "fish", "shrimp": "shrimp", "onion": "onion", "bowl": "bowl",
+        "bun": "bun", "ball": "bun", "cup": "cup", "fruit": "fruit", "sugarapple": "fruit", "bean": "fruit",
+        "sheep": "sheep", "monkey": "monkey", "lantern": "lantern", "balloon": "lantern", "zombie": "zombie",
+        "tower": "tower", "turtle": "turtle", "REdragon": "dragon", "REtbird": "dragon", "demon": "demon",
+        "trotter": "trotter", "wind": "wind", "cloud": "wind", "box": "box", "disc": "disc", "bullet": "disc",
+        "sausage": "sausage", "lion": "lion", "tree": "tree", "bigtree": "tree", "train": "train",
+        "jar": "jar", "puppet": "puppet", "chip": "chip", "plane": "plane", "gull": "plane",
+        "tetra": "tetra", "umbrella": "umbrella", "duck": "duck", "rock": "rock", "REgolem": "rock",
+        "egg": "bun", "leek": "onion"}
+    if name.contains("火雞肉飯"):
+        return "turkeyrice"
+    if name.contains("撒旦諾斯"):
+        return "demon"
+    return smap.get(shape, "")
 
 func play_music(n: String):
     if music_name == n and $Music.playing:
         return
     music_name = n
-    var s = load("res://audio/%s.ogg" % n)
+    # CACHE_MODE_IGNORE：換曲時舊 BGM 真的釋放，不被 ResourceLoader 快取留住；ogg 本身串流解碼
+    var s = ResourceLoader.load("res://audio/%s.ogg" % n, "AudioStream", ResourceLoader.CACHE_MODE_IGNORE)
     if s is AudioStreamOggVorbis:
         s.loop = true
     $Music.stream = s
@@ -162,7 +275,10 @@ func sfx(n: String, vol := -2.0, pitch := 1.0):
     if not sfx_on:
         return
     if not sfx_cache.has(n):
-        sfx_cache[n] = load("res://audio/%s.wav" % n)
+        sfx_cache[n] = ResourceLoader.load("res://audio/%s.wav" % n, "AudioStream", ResourceLoader.CACHE_MODE_IGNORE)
+        sfx_lru.append(n)
+        while sfx_cache.size() > SFX_CACHE_MAX and not sfx_lru.is_empty():
+            sfx_cache.erase(sfx_lru.pop_front())
     var p: AudioStreamPlayer = sfx_pool[sfx_idx % sfx_pool.size()] if not sfx_pool.is_empty() else $Sfx
     sfx_idx += 1
     p.stream = sfx_cache[n]
@@ -266,6 +382,7 @@ func new_game():
     yaya_pos = Vector2.ZERO
     state = "map"
     overlay = ""
+    trim_tex_cache()
     play_music("bgm_town")
     save_game(true)
     var c = city(0)
@@ -276,9 +393,14 @@ func new_game():
     ])
 
 func save_game(silent := false):
+    if G.is_empty() or not G.has("party"):
+        return
+    G["_pos"] = [hero_pos.x, hero_pos.y]
+    G["_saved_at"] = int(Time.get_unix_time_from_system())
     var f = FileAccess.open("user://yusha_save.json", FileAccess.WRITE)
     if f:
         f.store_string(JSON.stringify(G))
+        save_peek = {"stage": stage(), "name": str(G.get("name", ""))}
         if not silent:
             show_dialog(["冒險紀錄已保存。芽芽：主人記得常存檔汪！"])
     elif not silent:
@@ -294,8 +416,36 @@ func load_game() -> bool:
     G = data
     state = "map"
     overlay = ""
+    hero_pos = SPAWN
+    var sp = G.get("_pos", [])
+    if sp is Array and sp.size() == 2:
+        var cand = Vector2(clampf(float(sp[0]), 80, WORLD.x - 80), clampf(float(sp[1]), 340, WORLD.y - 90))
+        if not collides(cand):
+            hero_pos = cand
+    hero_vel = Vector2.ZERO
+    cam_init = false
+    trail = []
+    follower_pos = []
+    yaya_pos = Vector2.ZERO
+    trim_tex_cache()
     play_music("bgm_town")
     return true
+
+func peek_save():
+    save_peek = {}
+    if not FileAccess.file_exists("user://yusha_save.json"):
+        return
+    var f = FileAccess.open("user://yusha_save.json", FileAccess.READ)
+    if f:
+        var data = JSON.parse_string(f.get_as_text())
+        if typeof(data) == TYPE_DICTIONARY and data.has("party"):
+            save_peek = {"stage": int(data.get("stage", 0)), "name": str(data.get("name", ""))}
+
+func _notification(what):
+    # 切到背景/關閉前自動存檔，閃退重進可從標題「繼續冒險」接續
+    if what == NOTIFICATION_APPLICATION_FOCUS_OUT or what == NOTIFICATION_WM_CLOSE_REQUEST:
+        if not G.is_empty() and G.has("party") and state in ["map", "battle"]:
+            save_game(true)
 
 func has_save() -> bool:
     return FileAccess.file_exists("user://yusha_save.json")
@@ -366,7 +516,9 @@ func draw_ellipse(c: Vector2, r: Vector2, col: Color):
     draw_colored_polygon(pts, col)
 
 func sprite(name: String, feet: Vector2, height: float, mod := Color.WHITE, flip := false, rot := 0.0, scl := Vector2.ONE):
-    var tx: Texture2D = tex[name]
+    var tx: Texture2D = get_tex(name)
+    if tx == null or tx.get_height() <= 0:
+        return
     var w = height * tx.get_width() / tx.get_height()
     draw_ellipse(feet + Vector2(0, -4), Vector2(w * 0.36 * scl.x, 10), Color(0, 0, 0, 0.28 * mod.a))
     var sx = (-1.0 if flip else 1.0) * scl.x
@@ -376,11 +528,11 @@ func sprite(name: String, feet: Vector2, height: float, mod := Color.WHITE, flip
 
 func member_sprite(m: Dictionary) -> String:
     var id = str(m.get("id", "hero"))
-    if id != "hero" and tex.has("char_" + id):
+    if id != "hero" and has_tex_file("char_" + id):
         return "char_" + id
     var g = str(G.get("gender", create_gender))
     var key = "hero_%s_%s" % [g, str(m.get("cls", "hero"))]
-    return key if tex.has(key) else "hero"
+    return key if has_tex_file(key) else "hero"
 
 func npc_sprite(kind: String) -> String:
     var map = {"influ": "npc_influ", "mayor": "npc_mayor", "star": "npc_star", "joke": "npc_joke",
@@ -407,20 +559,46 @@ func hpbar(pos: Vector2, hp: int, mx: int, col: Color, w := 220.0, disp := -1.0)
     draw_style_box(sb, Rect2(pos, Vector2(w * clamp(float(hp) / max(mx, 1), 0, 1), 20)))
 
 func add_float(txt: String, pos: Vector2, col: Color, big := false):
+    if floats.size() > 24:
+        floats.pop_front()
     floats.append({"text": txt, "pos": pos + Vector2(-230 + randf_range(-14, 14), 0), "color": col, "t": 0.0, "big": big})
 
-func burst(pos: Vector2, col: Color, n := 14, speed := 260.0, size := 7.0, grav := 520.0, life := 0.55):
-    for k in range(n):
+func _part() -> Dictionary:
+    return parts_pool.pop_back() if not parts_pool.is_empty() else {}
+
+func burst(pos: Vector2, col: Color, n := 14, speed := 260.0, size := 7.0, grav := 520.0, life := 0.55, shape := "circle"):
+    n = mini(n, PARTS_MAX - parts.size())  # 全域粒子預算，滿了就截斷不爆記憶體
+    for k in range(maxi(n, 0)):
         var a = randf() * TAU
         var sp = speed * randf_range(0.35, 1.15)
-        parts.append({"pos": pos, "vel": Vector2(cos(a), sin(a) - 0.35) * sp, "col": col,
-            "t": 0.0, "life": life * randf_range(0.6, 1.25), "size": size * randf_range(0.55, 1.4), "grav": grav})
+        var d = _part()
+        d["pos"] = pos
+        d["vel"] = Vector2(cos(a), sin(a) - 0.35) * sp
+        d["col"] = col
+        d["t"] = 0.0
+        d["life"] = life * randf_range(0.6, 1.25)
+        d["size"] = size * randf_range(0.55, 1.4)
+        d["grav"] = grav
+        d["shape"] = shape
+        d["rot"] = randf() * TAU
+        parts.append(d)
+    parts_peak = maxi(parts_peak, parts.size())
 
 func dust(pos: Vector2, n := 3):
-    for k in range(n):
-        parts.append({"pos": pos + Vector2(randf_range(-16, 16), randf_range(-4, 2)),
-            "vel": Vector2(randf_range(-46, 46), randf_range(-58, -18)), "col": Color(0.92, 0.86, 0.72, 0.5),
-            "t": 0.0, "life": randf_range(0.35, 0.6), "size": randf_range(6, 13), "grav": -60.0})
+    n = mini(n, PARTS_MAX - parts.size())
+    for k in range(maxi(n, 0)):
+        var d = _part()
+        d["pos"] = pos + Vector2(randf_range(-16, 16), randf_range(-4, 2))
+        d["vel"] = Vector2(randf_range(-46, 46), randf_range(-58, -18))
+        d["col"] = Color(0.92, 0.86, 0.72, 0.5)
+        d["t"] = 0.0
+        d["life"] = randf_range(0.35, 0.6)
+        d["size"] = randf_range(6, 13)
+        d["grav"] = -60.0
+        d["shape"] = "circle"
+        d["rot"] = 0.0
+        parts.append(d)
+    parts_peak = maxi(parts_peak, parts.size())
 
 func add_trauma(v: float):
     trauma = clamp(trauma + v, 0.0, 1.0)
@@ -430,6 +608,366 @@ func shake_off() -> Vector2:
         return Vector2.ZERO
     var m = trauma * trauma * 26.0
     return Vector2(sin(t * 91.0) + sin(t * 57.0) * 0.6, cos(t * 83.0) + sin(t * 67.0) * 0.6) * m * 0.62
+
+# ---------- 華麗特效系統（程式繪製，不加圖檔；粒子守 PARTS_MAX 預算） ----------
+func star_pts(c: Vector2, r_out: float, r_in: float, points: int, rot: float) -> PackedVector2Array:
+    var pts := PackedVector2Array()
+    for i in range(points * 2):
+        var r = r_out if i % 2 == 0 else r_in
+        var a = rot + TAU * i / float(points * 2)
+        pts.append(c + Vector2(cos(a), sin(a)) * r)
+    return pts
+
+func leaf_pts(c: Vector2, len_: float, rot: float) -> PackedVector2Array:
+    var d = Vector2(cos(rot), sin(rot))
+    var n = Vector2(-d.y, d.x)
+    return PackedVector2Array([c + d * len_, c + n * len_ * 0.34, c - d * len_, c - n * len_ * 0.34])
+
+func spawn_fx(kind: String, pos: Vector2, col: Color, col2: Color, scale_ := 1.0, dur := 0.5, from := Vector2.ZERO, label_txt := "", shape := "circle", sprite_key := ""):
+    if fx.size() >= FX_MAX:
+        fx.pop_front()
+    fx.append({"kind": kind, "pos": pos, "from": from, "col": col, "col2": col2, "t": 0.0, "dur": dur,
+        "scale": scale_, "label": label_txt, "shape": shape, "sprite_key": sprite_key, "seed": randf() * 100.0})
+    fx_peak = maxi(fx_peak, fx.size())
+
+func elem_colors(elem: String) -> Array:
+    match elem:
+        "fire": return [Color(1, 0.45, 0.15), Color(1, 0.8, 0.25)]
+        "water": return [Color(0.3, 0.75, 1), Color(0.75, 0.95, 1)]
+        "wind": return [Color(0.35, 0.95, 0.55), Color(0.85, 1, 0.7)]
+        "earth": return [Color(0.85, 0.55, 0.25), Color(1, 0.8, 0.45)]
+        "light": return [Color(1, 0.9, 0.45), Color(1, 1, 0.9)]
+        "dark": return [Color(0.55, 0.3, 0.95), Color(0.2, 0.1, 0.4)]
+        "thunder": return [Color(1, 0.95, 0.35), Color(1, 1, 1)]
+    return [Color(1, 0.9, 0.6), Color.WHITE]
+
+func elem_shape(elem: String) -> String:
+    match elem:
+        "fire": return "flame"
+        "water": return "drop"
+        "wind": return "leaf"
+        "earth": return "shard"
+        "light": return "star"
+        "thunder": return "spark"
+    return "circle"
+
+# 每位角色專屬普攻風格：夥伴優先於職業（巴恩≠一般騎士、莉娜≠一般法師…）
+func member_style(m: Dictionary) -> Dictionary:
+    var id = str(m.get("id", "hero"))
+    match id:
+        "barn": return {"kind": "barn_earth", "col": Color(0.9, 0.55, 0.2), "col2": Color(1, 0.82, 0.4), "ranged": false, "shape": "shard"}
+        "yun": return {"kind": "yun_ripple", "col": Color(0.35, 0.8, 1), "col2": Color(0.8, 0.96, 1), "ranged": true, "shape": "drop"}
+        "lina": return {"kind": "lina_fire", "col": Color(1, 0.4, 0.12), "col2": Color(1, 0.78, 0.22), "ranged": true, "shape": "flame"}
+        "shadow": return {"kind": "shadow_x", "col": Color(0.45, 0.25, 0.85), "col2": Color(0.12, 0.06, 0.28), "ranged": false, "shape": "spark"}
+        "fei": return {"kind": "fei_feather", "col": Color(0.25, 0.9, 0.75), "col2": Color(0.85, 1, 0.92), "ranged": true, "shape": "feather"}
+    match str(m.get("cls", "hero")):
+        "knight": return {"kind": "knight_cross", "col": Color(1, 0.8, 0.25), "col2": Color(1, 0.97, 0.8), "ranged": false, "shape": "star"}
+        "mage": return {"kind": "mage_star", "col": Color(0.72, 0.4, 1), "col2": Color(0.95, 0.8, 1), "ranged": true, "shape": "star"}
+        "priest": return {"kind": "priest_seal", "col": Color(1, 0.88, 0.45), "col2": Color(1, 1, 0.92), "ranged": true, "shape": "star"}
+        "thief": return {"kind": "thief_shadow", "col": Color(0.5, 0.35, 0.9), "col2": Color(0.16, 0.1, 0.35), "ranged": false, "shape": "spark"}
+        "hunter": return {"kind": "hunter_arrow", "col": Color(0.4, 0.95, 0.45), "col2": Color(0.9, 1, 0.75), "ranged": true, "shape": "leaf"}
+    return {"kind": "hero_arc", "col": Color(1, 0.85, 0.35), "col2": Color.WHITE, "ranged": false, "shape": "star"}
+
+func spawn_style_fx(m: Dictionary, from: Vector2, pos: Vector2, big := false, label_txt := ""):
+    var st = member_style(m)
+    var sc = 1.45 if big else 1.0
+    spawn_fx(st["kind"], pos, st["col"], st["col2"], sc, 0.55 if big else 0.45, from, label_txt, st["shape"], member_sprite(m))
+    burst(pos, st["col"], 24 if big else 14, 330 if big else 260, 8, -60 if st["ranged"] else 480, 0.6, st["shape"])
+    burst(pos, st["col2"], 10 if big else 6, 200, 6, -160, 0.7, "star")
+
+func spawn_yaya_fx(pos: Vector2, label_txt := ""):
+    spawn_fx("yaya_claw", pos, Color(1, 0.62, 0.25), Color(1, 0.9, 0.6), 1.0, 0.45, Vector2.ZERO, label_txt, "spark", "yaya")
+    burst(pos, Color(1, 0.75, 0.4), 12, 240, 7, 420, 0.5, "spark")
+
+func skill_elem(sid: String, sk: Dictionary, fallback: String) -> String:
+    if str(sk.get("n", "")).contains("雷"):
+        return "thunder"
+    return str(sk.get("elem", fallback))
+
+func spawn_skill_fx(m: Dictionary, sid: String, sk: Dictionary, from: Vector2, pos: Vector2, big := false, label_txt := ""):
+    var elem = skill_elem(sid, sk, str(m.get("elem", "")))
+    var kind = ""
+    match sid:
+        "whirl": kind = "whirl"
+        "rain", "barrage": kind = "arrows_rain"
+        "double": kind = "double_arc"
+        "steal": kind = "steal"
+        "aim": kind = "hunter_arrow"
+    if kind == "" and elem in ["fire", "water", "wind", "earth", "light", "dark", "thunder"] and sk.has("elem") or kind == "" and elem == "thunder":
+        kind = "elem_" + elem
+    if kind == "":
+        spawn_style_fx(m, from, pos, true, label_txt)
+        return
+    var cols = elem_colors(elem) if kind.begins_with("elem_") else [member_style(m)["col"], member_style(m)["col2"]]
+    spawn_fx(kind, pos, cols[0], cols[1], 1.5 if big else 1.15, 0.7 if big else 0.55, from, label_txt, elem_shape(elem), member_sprite(m))
+    burst(pos, cols[0], 26 if big else 18, 360, 9, -80 if elem in ["light", "dark", "wind"] else 380, 0.7, elem_shape(elem))
+    burst(pos, cols[1], 12, 220, 7, -200, 0.8, "star")
+    if big:
+        spawn_fx("screen_flash", Vector2(360, 640), cols[0], cols[1], 1.0, 0.4)
+
+func spawn_elem_fx(elem: String, pos: Vector2, big := false, label_txt := ""):
+    var e = elem if elem in ["fire", "water", "wind", "earth", "light", "dark", "thunder"] else "dark"
+    var cols = elem_colors(e)
+    spawn_fx("elem_" + e, pos, cols[0], cols[1], 1.4 if big else 1.05, 0.65 if big else 0.5, Vector2.ZERO, label_txt, elem_shape(e))
+    burst(pos, cols[0], 24 if big else 16, 340, 9, -60 if e in ["light", "dark", "wind"] else 400, 0.65, elem_shape(e))
+    if big:
+        spawn_fx("screen_flash", Vector2(360, 640), cols[0], cols[1], 1.0, 0.4)
+
+func spawn_heal_fx(pos: Vector2, big := false, revive := false, label_txt := ""):
+    spawn_fx("revive" if revive else "heal", pos, Color(0.45, 1, 0.6), Color(1, 0.92, 0.5), 1.35 if big else 1.0, 0.75, Vector2.ZERO, label_txt, "star")
+    burst(pos + Vector2(0, 40), Color(0.55, 1, 0.65), 18 if big else 12, 130, 8, -340, 0.9, "star")
+    burst(pos + Vector2(0, 40), Color(1, 0.92, 0.5), 8, 90, 6, -280, 1.0, "circle")
+
+func spawn_buff_fx(pos: Vector2, col := Color(0.55, 0.85, 1)):
+    spawn_fx("buff", pos, col, Color.WHITE, 1.0, 0.65, Vector2.ZERO, "", "star")
+    burst(pos + Vector2(0, 30), col, 12, 120, 7, -260, 0.8, "star")
+
+func spawn_proj(from: Vector2, pos: Vector2, col: Color, col2: Color, shape: String, dur := 0.2):
+    spawn_fx("proj", pos, col, col2, 1.0, dur, from, "", shape)
+
+func draw_fx():
+    for f in fx:
+        var p = clamp(float(f["t"]) / float(f["dur"]), 0.0, 1.0)
+        var ease = 1.0 - pow(1.0 - p, 2.0)
+        var a = pow(1.0 - p, 0.65)
+        var pos: Vector2 = f["pos"]
+        var col: Color = f["col"]
+        var col2: Color = f["col2"]
+        var sc: float = f["scale"]
+        var r = 96.0 * sc * (0.35 + 0.65 * ease)
+        var seed: float = f["seed"]
+        match str(f["kind"]):
+            "screen_flash":
+                draw_rect(Rect2(0, 0, 720, 1280), Color(col, 0.26 * a))
+            "proj":
+                var cur: Vector2 = f["from"].lerp(pos, ease) + Vector2(0, -sin(ease * PI) * 46.0)
+                var dir = (pos - f["from"]).normalized()
+                draw_circle(cur, 26, Color(col, 0.3 * a + 0.2))
+                match str(f["shape"]):
+                    "leaf", "feather":
+                        draw_colored_polygon(leaf_pts(cur, 34, dir.angle()), Color(col, a))
+                        draw_line(cur - dir * 40, cur - dir * 8, Color(col2, a), 4)
+                    "flame":
+                        draw_colored_polygon(PackedVector2Array([cur + Vector2(0, -34), cur + Vector2(20, 16), cur + Vector2(0, 26), cur + Vector2(-20, 16)]), Color(col, a))
+                        draw_circle(cur, 11, Color(col2, a))
+                    "drop":
+                        draw_circle(cur, 17, Color(col, a))
+                        draw_circle(cur + Vector2(-5, -6), 6, Color(1, 1, 1, 0.85 * a))
+                    "star":
+                        draw_colored_polygon(star_pts(cur, 30, 12, 4, t * 9.0), Color(col, a))
+                        draw_circle(cur, 8, Color(col2, a))
+                    "shard":
+                        draw_colored_polygon(PackedVector2Array([cur + Vector2(0, -28), cur + Vector2(18, 18), cur + Vector2(-18, 18)]), Color(col, a))
+                    _:
+                        draw_circle(cur, 18, Color(col, a))
+                        draw_circle(cur, 9, Color(col2, a))
+            "hero_arc", "double_arc":
+                var sets = 2 if f["kind"] == "double_arc" else 1
+                for si in range(sets):
+                    var c = pos + Vector2((si * 2 - 1) * 34 * sc, si * -18)
+                    for k in range(3):
+                        var a0 = lerpf(-2.5, -0.25, clamp(ease * 1.3 - k * 0.1 - si * 0.12, 0.0, 1.0))
+                        draw_arc(c, r - k * 24 * sc, a0, a0 + 1.25, 30, Color(col, 0.95 * a), (15 - k * 3) * sc)
+                        draw_arc(c, r - k * 24 * sc, a0, a0 + 1.25, 30, Color(1, 1, 1, 0.95 * a), 4.5 * sc)
+                var sd2 = Vector2(0.72, 0.72)
+                draw_line(pos - sd2 * r * 1.15, pos + sd2 * r * 1.15, Color(col, 0.9 * a), 17 * sc * a + 4)
+                draw_line(pos - sd2 * r * 1.15, pos + sd2 * r * 1.15, Color(1, 1, 1, 0.95 * a), 6 * sc)
+                draw_colored_polygon(star_pts(pos, 26 * sc * a + 6, 10 * sc, 4, t * 6.0), Color(col2, a))
+            "knight_cross":
+                var rot = lerpf(-0.5, 0.12, ease)
+                for ang in [rot, rot + PI / 2.0]:
+                    var d = Vector2(cos(ang), sin(ang))
+                    draw_line(pos - d * r * 1.25, pos + d * r * 1.25, Color(col, 0.95 * a), 20 * sc * a + 4)
+                    draw_line(pos - d * r * 1.25, pos + d * r * 1.25, Color(1, 1, 1, 0.95 * a), 6 * sc)
+                draw_arc(pos, r * 0.92, 0, TAU, 44, Color(col, 0.8 * a), 6 * sc)
+                draw_colored_polygon(star_pts(pos, 30 * sc, 12 * sc, 4, 0.4), Color(col2, a))
+            "mage_star":
+                draw_colored_polygon(star_pts(pos, r * 1.15, r * 0.42, 8, t * 3.2 + seed), Color(col, 0.88 * a))
+                draw_colored_polygon(star_pts(pos, r * 0.62, r * 0.26, 8, -t * 4.5), Color(col2, 0.95 * a))
+                draw_arc(pos, r * 1.18, t * 2.0, t * 2.0 + PI * 1.5, 40, Color(col, 0.8 * a), 7 * sc)
+                draw_circle(pos, 13 * sc, Color.WHITE if a > 0.4 else Color(1, 1, 1, a))
+            "priest_seal", "elem_light":
+                var pillar_h = (340.0 if f["kind"] == "elem_light" else 230.0) * sc
+                for i in range(3):
+                    var w = (86.0 - i * 22.0) * sc
+                    draw_rect(Rect2(pos.x - w / 2, pos.y - pillar_h, w, pillar_h), Color(col, (0.16 + i * 0.13) * a))
+                draw_arc(pos, r, t * 1.8, t * 1.8 + TAU, 48, Color(col, 0.95 * a), 7 * sc)
+                draw_arc(pos, r * 0.72, -t * 2.6, -t * 2.6 + TAU, 44, Color(col2, 0.9 * a), 4.5 * sc)
+                for i in range(12):
+                    var ang = TAU * i / 12.0 + t * 1.8
+                    var d = Vector2(cos(ang), sin(ang))
+                    draw_line(pos + d * r * 0.82, pos + d * r * 1.02, Color(col, a), 5 * sc)
+                draw_polyline(star_pts(pos, r * 0.66, r * 0.66, 5, -PI / 2.0 + t * 0.8) + PackedVector2Array([star_pts(pos, r * 0.66, r * 0.66, 5, -PI / 2.0 + t * 0.8)[0]]), Color(col2, 0.85 * a), 3.5 * sc)
+                draw_line(pos + Vector2(0, -34 * sc), pos + Vector2(0, 34 * sc), Color(1, 1, 1, a), 9 * sc)
+                draw_line(pos + Vector2(-24 * sc, -8 * sc), pos + Vector2(24 * sc, -8 * sc), Color(1, 1, 1, a), 9 * sc)
+            "thief_shadow", "shadow_x":
+                if str(f["sprite_key"]) != "" and f["kind"] == "thief_shadow":
+                    sprite(str(f["sprite_key"]), pos + Vector2(-56 * sc, 108 * sc), 172 * sc, Color(0.25, 0.15, 0.5, 0.4 * a), true)
+                    sprite(str(f["sprite_key"]), pos + Vector2(30 * sc, 108 * sc), 172 * sc, Color(0.25, 0.15, 0.5, 0.25 * a), true)
+                if f["kind"] == "shadow_x":
+                    for sgn in [1.0, -1.0]:
+                        var d = Vector2(0.72, 0.72 * sgn)
+                        draw_line(pos - d * r * 1.2, pos + d * r * 1.2, Color(col2, 0.9 * a), 24 * sc * a + 5)
+                        draw_line(pos - d * r * 1.2, pos + d * r * 1.2, Color(col, 0.95 * a), 9 * sc)
+                else:
+                    for k in range(3):
+                        var off = Vector2((k - 1) * 42 * sc, (1 - k) * 30 * sc)
+                        var d = Vector2(0.66, 0.75)
+                        var grow = clamp(ease * 1.4 - k * 0.12, 0.0, 1.0)
+                        draw_line(pos + off - d * r * grow, pos + off + d * r * grow, Color(col2, 0.88 * a), 21 * sc * a + 5)
+                        draw_line(pos + off - d * r * grow, pos + off + d * r * grow, Color(col, 0.97 * a), 8 * sc)
+                draw_arc(pos, r * 0.55, -t * 5.0, -t * 5.0 + PI * 1.4, 32, Color(col, 0.75 * a), 6 * sc)
+            "hunter_arrow":
+                var tip = pos + Vector2(16, 0)
+                var tail = tip + Vector2(-r * 1.7, -r * 0.72) * (0.4 + 0.6 * ease)
+                draw_line(tail, tip, Color(0.55, 0.38, 0.2, a), 8 * sc)
+                draw_colored_polygon(PackedVector2Array([tip + Vector2(30 * sc, 8 * sc), tip + Vector2(-16 * sc, -16 * sc), tip + Vector2(-8 * sc, 14 * sc)]), Color(col2, a))
+                for sgn in [1.0, -1.0]:
+                    draw_colored_polygon(leaf_pts(tail + Vector2(8, 6 * sgn), 30 * sc, -0.42 + sgn * 0.65), Color(col, 0.92 * a))
+                draw_arc(pos, r * 0.62, 0, TAU, 40, Color(col, 0.85 * a), 6 * sc)
+                for i in range(6):
+                    var ang = TAU * i / 6.0 + t * 2.4
+                    draw_colored_polygon(leaf_pts(pos + Vector2(cos(ang), sin(ang)) * r * 0.85, 20 * sc, ang + 0.7), Color(col, 0.85 * a))
+            "barn_earth", "elem_earth":
+                var base = pos + Vector2(0, 92 * sc)
+                for i in range(7):
+                    var x = (i - 3) * 34.0 * sc
+                    var h = (120.0 - abs(i - 3) * 18.0) * sc * ease
+                    draw_colored_polygon(PackedVector2Array([base + Vector2(x - 24 * sc, 0), base + Vector2(x + sin(seed + i) * 10.0, -h), base + Vector2(x + 24 * sc, 0)]), Color(col.darkened(0.12 * abs(i - 3)), 0.95 * a))
+                    draw_line(base + Vector2(x, -h), base + Vector2(x + 8 * sc, -h * 0.4), Color(col2, 0.8 * a), 4 * sc)
+                for i in range(5):
+                    var ang = PI * (0.12 + i * 0.19)
+                    var d = Vector2(cos(ang), sin(ang) * 0.32)
+                    var pts := PackedVector2Array()
+                    for k2 in range(4):
+                        pts.append(base + d * (k2 * 42.0 * sc * ease) + Vector2(sin(seed + i * 7 + k2 * 3) * 9.0, 0))
+                    draw_polyline(pts, Color(0.32, 0.2, 0.12, 0.9 * a), 6 * sc)
+                draw_set_transform(base, 0, Vector2(1, 0.3))
+                draw_arc(Vector2.ZERO, r * 1.25, 0, TAU, 44, Color(col, 0.8 * a), 8 * sc)
+                draw_set_transform(Vector2.ZERO, 0, Vector2.ONE)
+            "yun_ripple", "elem_water":
+                if f["kind"] == "elem_water":
+                    for i in range(6):
+                        var x = (i - 2.5) * 36.0 * sc
+                        var h = (170.0 - abs(i - 2.5) * 26.0) * sc * ease
+                        var base2 = pos + Vector2(x, 96 * sc)
+                        draw_colored_polygon(PackedVector2Array([base2 + Vector2(-20 * sc, 0), base2 + Vector2(sin(seed + i * 2.0) * 8.0, -h), base2 + Vector2(20 * sc, 0)]), Color(col, 0.82 * a))
+                        draw_line(base2 + Vector2(0, -h), base2 + Vector2(6 * sc, -h * 0.35), Color(1, 1, 1, 0.9 * a), 4 * sc)
+                draw_circle(pos, r * 0.62, Color(col, 0.18 * a))
+                for k in range(3):
+                    var rr = r * (0.45 + k * 0.34) * (0.5 + 0.5 * ease)
+                    draw_set_transform(pos + Vector2(0, 84 * sc), 0, Vector2(1, 0.32))
+                    draw_arc(Vector2.ZERO, rr, 0, TAU, 44, Color(col, (0.9 - k * 0.22) * a), 7 * sc)
+                    draw_set_transform(Vector2.ZERO, 0, Vector2.ONE)
+                for i in range(8):
+                    var ang = TAU * i / 8.0 + seed
+                    var dp = pos + Vector2(cos(ang) * r * 0.9, sin(ang) * r * 0.35 - ease * 66.0 * sc)
+                    draw_circle(dp, 9 * sc, Color(col2, 0.9 * a))
+                    draw_circle(dp + Vector2(-3, -3), 3.5 * sc, Color(1, 1, 1, a))
+            "lina_fire", "elem_fire":
+                var tall = (330.0 if f["kind"] == "elem_fire" else 240.0) * sc
+                var base3 = pos + Vector2(0, 96 * sc)
+                var layers = [[1.0, Color(0.92, 0.25, 0.08)], [0.72, Color(1, 0.5, 0.12)], [0.46, Color(1, 0.82, 0.3)]]
+                for li in range(layers.size()):
+                    var fc: Color = layers[li][1]
+                    for tongue in range(5):
+                        var tx = (tongue - 2) * 38.0 * sc * float(layers[li][0])
+                        var w = 44.0 * sc * float(layers[li][0]) * (0.55 + 0.45 * ease)
+                        var h = tall * (0.6 + 0.4 * ease) * (1.0 - li * 0.16) * (1.0 - abs(tongue - 2) * 0.17)
+                        var sway = sin(t * 13.0 + li * 1.7 + tongue * 2.3 + seed) * 18.0 * sc
+                        draw_colored_polygon(PackedVector2Array([base3 + Vector2(tx - w, 0), base3 + Vector2(tx - w * 0.5, -h * 0.42), base3 + Vector2(tx + sway, -h), base3 + Vector2(tx + w * 0.5, -h * 0.42), base3 + Vector2(tx + w, 0)]), Color(fc, 0.72 * a))
+                draw_arc(pos, r * 1.08, 0, TAU, 44, Color(col, 0.85 * a), 9 * sc)
+                draw_circle(pos, 30 * sc * a + 6, Color(1, 0.95, 0.75, 0.9 * a))
+            "fei_feather":
+                for i in range(3):
+                    var ang = -0.85 + i * 0.55 + ease * 0.35
+                    var c = pos + Vector2(cos(ang), sin(ang)) * r * 0.55
+                    draw_colored_polygon(leaf_pts(c, 62 * sc, ang + PI / 2.0), Color(col, 0.92 * a))
+                    draw_line(c - Vector2(cos(ang + PI / 2.0), sin(ang + PI / 2.0)) * 52 * sc, c + Vector2(cos(ang + PI / 2.0), sin(ang + PI / 2.0)) * 52 * sc, Color(col2, a), 4 * sc)
+                draw_arc(pos, r * 0.8, t * 3.0, t * 3.0 + PI * 1.45, 40, Color(col, 0.8 * a), 6 * sc)
+            "yaya_claw":
+                for k in range(3):
+                    var off = Vector2((k - 1) * 46 * sc, (1 - k) * 34 * sc)
+                    var d = Vector2(0.66, 0.75)
+                    var grow = clamp(ease * 1.4 - k * 0.12, 0.0, 1.0)
+                    draw_line(pos + off - d * r * 0.92 * grow, pos + off + d * r * 0.92 * grow, Color(col, 0.96 * a), 19 * sc * a + 5)
+                    draw_line(pos + off - d * r * 0.92 * grow, pos + off + d * r * 0.92 * grow, Color(1, 1, 1, 0.92 * a), 6 * sc)
+                var paw = pos + Vector2(58 * sc, 66 * sc)
+                draw_ellipse(paw, Vector2(27, 21) * sc, Color(col, 0.85 * a))
+                for i in range(4):
+                    draw_circle(paw + Vector2((i - 1.5) * 21.0 * sc, -27 * sc - (6.0 if i in [1, 2] else 0.0)), 10.5 * sc, Color(col, 0.85 * a))
+            "elem_wind", "whirl":
+                for k in range(4):
+                    var rr = r * (0.4 + k * 0.24)
+                    var a0 = t * (6.0 - k) + k * 1.4 + seed
+                    draw_arc(pos, rr, a0, a0 + PI * 1.25, 40, Color(col, (0.95 - k * 0.16) * a), (13 - k * 2) * sc)
+                for i in range(7):
+                    var ang = t * 5.0 + TAU * i / 7.0
+                    draw_colored_polygon(leaf_pts(pos + Vector2(cos(ang), sin(ang) * 0.8) * r * 1.02, 24 * sc, ang + 1.2), Color(col2, 0.9 * a))
+            "elem_dark":
+                for k in range(4):
+                    var rr = r * (1.12 - k * 0.24) * (1.08 - 0.25 * ease)
+                    var a0 = -t * (4.5 + k * 1.3) + k * 1.1
+                    draw_arc(pos, rr, a0, a0 + PI * 1.35, 42, Color(col2, 0.88 * a), (16 - k * 2) * sc)
+                    draw_arc(pos, rr, a0, a0 + PI * 1.35, 42, Color(col, 0.9 * a), 6 * sc)
+                draw_circle(pos, 34 * sc * (0.6 + 0.4 * ease), Color(0.08, 0.04, 0.18, 0.92 * a))
+                draw_arc(pos, 40 * sc, t * 7.0, t * 7.0 + PI * 1.6, 36, Color(col, a), 6 * sc)
+            "elem_thunder":
+                var top = pos + Vector2(sin(seed) * 60.0, -540 * sc)
+                var pts := PackedVector2Array()
+                for i in range(8):
+                    var pp = float(i) / 7.0
+                    pts.append(top.lerp(pos, pp) + Vector2(sin(seed * 3.0 + i * 2.7) * 44.0 * sc * (1.0 - pp), 0))
+                draw_polyline(pts, Color(col, 0.55 * a), 17 * sc)
+                draw_polyline(pts, Color(1, 1, 1, 0.98 * a), 6 * sc)
+                for b in range(3):
+                    var bp = pts[2 + b * 2]
+                    var sgn = 1.0 if b % 2 == 0 else -1.0
+                    draw_polyline(PackedVector2Array([bp, bp + Vector2(sgn * 62 * sc, 52 * sc), bp + Vector2(sgn * 34 * sc, 104 * sc)]), Color(col, 0.9 * a), 5 * sc)
+                draw_circle(pos, 52 * sc * a + 8, Color(1, 0.97, 0.7, 0.75 * a))
+                draw_arc(pos, r, 0, TAU, 44, Color(col, 0.85 * a), 7 * sc)
+            "heal", "revive":
+                if f["kind"] == "revive":
+                    for i in range(3):
+                        var w = (92.0 - i * 24.0) * sc
+                        draw_rect(Rect2(pos.x - w / 2, pos.y - 330 * sc, w, 330 * sc), Color(col2, (0.15 + i * 0.13) * a))
+                    for i in range(5):
+                        var fp = pos + Vector2(sin(seed + i * 2.4) * 74.0 * sc, -240.0 * sc + ease * 230.0 * sc + i * 16.0)
+                        draw_colored_polygon(leaf_pts(fp, 26 * sc, 0.9 + sin(t * 4.0 + i) * 0.5), Color(1, 1, 1, 0.92 * a))
+                draw_set_transform(pos + Vector2(0, 88 * sc), 0, Vector2(1, 0.3))
+                draw_arc(Vector2.ZERO, r * 0.85, 0, TAU, 44, Color(col, 0.9 * a), 7 * sc)
+                draw_arc(Vector2.ZERO, r * 0.58, t * 2.2, t * 2.2 + PI * 1.6, 40, Color(col2, 0.9 * a), 5 * sc)
+                draw_set_transform(Vector2.ZERO, 0, Vector2.ONE)
+                draw_line(pos + Vector2(0, -52 * sc), pos + Vector2(0, 20 * sc), Color(col, 0.95 * a), 13 * sc)
+                draw_line(pos + Vector2(-28 * sc, -30 * sc), pos + Vector2(28 * sc, -30 * sc), Color(col, 0.95 * a), 13 * sc)
+                for i in range(9):
+                    var mp = pos + Vector2(sin(seed + i * 2.9) * 72.0 * sc, 70.0 * sc - ease * (150.0 + (i % 3) * 46.0) * sc)
+                    draw_colored_polygon(star_pts(mp, 13 * sc, 5 * sc, 4, t * 5.0 + i), Color(col2, 0.92 * a))
+            "buff":
+                var shield = PackedVector2Array([pos + Vector2(0, -96 * sc), pos + Vector2(66 * sc, -66 * sc), pos + Vector2(66 * sc, 18 * sc), pos + Vector2(0, 92 * sc), pos + Vector2(-66 * sc, 18 * sc), pos + Vector2(-66 * sc, -66 * sc)])
+                draw_colored_polygon(shield, Color(col, 0.28 * a))
+                draw_polyline(shield + PackedVector2Array([shield[0]]), Color(col, 0.95 * a), 7 * sc)
+                for i in range(2):
+                    var cy = 26.0 * sc - i * 44.0 * sc - ease * 22.0 * sc
+                    draw_polyline(PackedVector2Array([pos + Vector2(-32 * sc, cy), pos + Vector2(0, cy - 30 * sc), pos + Vector2(32 * sc, cy)]), Color(1, 1, 1, 0.95 * a), 9 * sc)
+            "arrows_rain":
+                for i in range(20):
+                    var x = 46.0 + fmod(seed * 37.0 + i * 173.0, 628.0)
+                    var y = -60.0 + fmod(i * 211.0 + ease * 980.0, 900.0)
+                    var tip = Vector2(x, y)
+                    var tail = tip + Vector2(-34, -86)
+                    draw_line(tail, tip, Color(0.55, 0.38, 0.2, 0.92 * a), 6)
+                    draw_colored_polygon(PackedVector2Array([tip + Vector2(8, 22), tip + Vector2(-13, -8), tip + Vector2(13, -4)]), Color(col2, a))
+                    draw_colored_polygon(leaf_pts(tail + Vector2(-4, -4), 19, -1.9), Color(col, 0.9 * a))
+            "steal":
+                for i in range(7):
+                    var pp = clamp(ease * 1.25 - i * 0.05, 0.0, 1.0)
+                    var cp = pos.lerp(f["from"], pp) + Vector2(0, -sin(pp * PI) * 130.0 - i * 7.0)
+                    draw_circle(cp, 17 * sc, Color(1, 0.85, 0.3, a))
+                    draw_arc(cp, 10.5 * sc, 0, TAU, 18, Color(0.85, 0.6, 0.15, a), 3)
+                    label("G", cp + Vector2(-10, 8), 22, Color(0.6, 0.42, 0.1, a), HORIZONTAL_ALIGNMENT_CENTER, 20)
+        if str(f["label"]) != "":
+            nameplate(pos + Vector2(0, 132 * sc), str(f["label"]), 27)
 
 # ---------- 主迴圈 ----------
 func obstacles() -> Array:
@@ -536,12 +1074,37 @@ func _process(d):
             dialog_chars += d * 58.0
             if int(dialog_chars) / 4 != before / 4:
                 sfx("blip", -20, randf_range(0.92, 1.1))
-    # 粒子
-    for p in parts:
+    # 粒子（物件池回收，不每幀 filter 配置新陣列）
+    var pi := parts.size() - 1
+    while pi >= 0:
+        var p = parts[pi]
         p["t"] = float(p["t"]) + ed
         p["vel"] = p["vel"] + Vector2(0, float(p["grav"])) * ed
         p["pos"] = p["pos"] + p["vel"] * ed
-    parts = parts.filter(func(p): return float(p["t"]) < float(p["life"]))
+        p["rot"] = float(p.get("rot", 0.0)) + ed * 6.0
+        if float(p["t"]) >= float(p["life"]):
+            parts.remove_at(pi)
+            if parts_pool.size() < PARTS_MAX:
+                parts_pool.append(p)
+        pi -= 1
+    # 特效計時 + 投射物拖尾
+    var fi := fx.size() - 1
+    while fi >= 0:
+        var f = fx[fi]
+        f["t"] = float(f["t"]) + ed
+        if f["kind"] == "proj" and float(f["t"]) < float(f["dur"]):
+            var pp = clamp(float(f["t"]) / float(f["dur"]), 0.0, 1.0)
+            var cur: Vector2 = f["from"].lerp(f["pos"], pp) + Vector2(0, -sin(pp * PI) * 46.0)
+            burst(cur, f["col"], 2, 36, 6, 30, 0.32, str(f.get("shape", "circle")))
+        if float(f["t"]) >= float(f["dur"]):
+            fx.remove_at(fi)
+        fi -= 1
+    # 每 30 秒自動存檔（閃退重進接續）
+    if state in ["map", "battle"] and not G.is_empty() and G.has("party"):
+        autosave_t += d
+        if autosave_t >= 30.0:
+            autosave_t = 0.0
+            save_game(true)
     # 敵人閃白/擊退/死亡/血條殘影
     for e in enemies:
         e["flash"] = max(0.0, float(e.get("flash", 0)) - ed)
@@ -550,14 +1113,17 @@ func _process(d):
             e["death_t"] = float(e["death_t"]) + ed
         var disp = float(e.get("disp_hp", e["hp"]))
         e["disp_hp"] = move_toward(disp, float(maxi(int(e["hp"]), 0)), ed * float(e["maxhp"]) * 0.85)
-    for idx in range(actor_flash.size()):
+    for idx in actor_flash.keys():
         actor_flash[idx] = max(0.0, float(actor_flash[idx]) - ed)
+        if float(actor_flash[idx]) <= 0.0:
+            actor_flash.erase(idx)
     # 轉場
     if trans_t >= 0:
         trans_t += d
         if trans_t >= trans_dur * 0.5 and not trans_mid:
             trans_mid = true
             state = trans_to
+            trim_tex_cache()  # 場景切換釋放上一場景紋理（地圖 props/NPC、舊背景、舊怪物）
             sfx("thump", -10, 1.15)
             if trans_to == "battle":
                 win_started = false
@@ -657,7 +1223,6 @@ func _process(d):
         cam_init = true
     else:
         cam = cam.lerp(cam_target, 1.0 - exp(-d * 5.2))
-    slash_t = max(0, slash_t - ed)
     shake = max(0, shake - d)
     trauma = max(0.0, trauma - d * 2.6)
     for f in floats:
@@ -674,14 +1239,40 @@ func _draw():
         "battle": draw_battle()
         "ending": draw_ending()
         "gallery": draw_gallery()
+    draw_fx()
     if overlay != "":
         draw_overlay()
     if not dialog_pages.is_empty():
         draw_dialog()
     for p in parts:
-        var pa = 1.0 - float(p["t"]) / float(p["life"])
+        var pa = clamp(1.0 - float(p["t"]) / float(p["life"]), 0.0, 1.0)
         var pc: Color = p["col"]
-        draw_circle(p["pos"], float(p["size"]) * (0.5 + 0.5 * pa), Color(pc, pc.a * pa))
+        var pcol = Color(pc, pc.a * pa)
+        var psz = float(p["size"]) * (0.5 + 0.5 * pa)
+        var ppos: Vector2 = p["pos"]
+        match str(p.get("shape", "circle")):
+            "spark":
+                var dir: Vector2 = p["vel"].normalized() if p["vel"].length() > 1.0 else Vector2.RIGHT
+                draw_line(ppos - dir * psz * 1.9, ppos + dir * psz * 1.9, pcol, maxf(2.0, psz * 0.45))
+            "star":
+                draw_colored_polygon(star_pts(ppos, psz * 1.7, psz * 0.62, 4, float(p.get("rot", 0.0))), pcol)
+            "leaf":
+                draw_colored_polygon(leaf_pts(ppos, psz * 1.9, float(p.get("rot", 0.0))), pcol)
+            "shard":
+                var ra = float(p.get("rot", 0.0))
+                draw_colored_polygon(PackedVector2Array([ppos + Vector2(0, -psz * 1.7).rotated(ra), ppos + Vector2(psz, psz).rotated(ra), ppos + Vector2(-psz, psz).rotated(ra)]), pcol)
+            "flame":
+                draw_colored_polygon(PackedVector2Array([ppos + Vector2(0, -psz * 2.1), ppos + Vector2(psz * 0.95, psz * 0.7), ppos + Vector2(0, psz * 1.15), ppos + Vector2(-psz * 0.95, psz * 0.7)]), pcol)
+            "drop":
+                draw_colored_polygon(PackedVector2Array([ppos + Vector2(0, -psz * 1.8), ppos + Vector2(psz * 0.9, psz * 0.55), ppos + Vector2(0, psz * 1.2), ppos + Vector2(-psz * 0.9, psz * 0.55)]), pcol)
+            "coin":
+                draw_circle(ppos, psz, pcol)
+                draw_arc(ppos, psz * 0.62, 0, TAU, 18, Color(0.85, 0.6, 0.15, pa), 2.5)
+            "feather":
+                draw_colored_polygon(leaf_pts(ppos, psz * 2.2, float(p.get("rot", 0.0))), pcol)
+                draw_line(ppos - Vector2(cos(float(p.get("rot", 0.0))), sin(float(p.get("rot", 0.0)))) * psz * 1.6, ppos + Vector2(cos(float(p.get("rot", 0.0))), sin(float(p.get("rot", 0.0)))) * psz * 1.6, Color(1, 1, 1, 0.7 * pa), 2.0)
+            _:
+                draw_circle(ppos, psz, pcol)
     for f in floats:
         var ft = float(f.t)
         var pop = 1.0 + 0.85 * exp(-ft * 11.0) * cos(ft * 22.0)
@@ -694,14 +1285,18 @@ func _draw():
         draw_transition()
 
 func draw_title():
-    draw_texture_rect(tex.bg_title, Rect2(0, 0, 720, 1280), false)
+    draw_texture_rect(get_tex("bg_title"), Rect2(0, 0, 720, 1280), false)
     for i in range(24):
         draw_rect(Rect2(0, 720 + i * 24, 720, 24), Color(0.05, 0.08, 0.16, 0.66 * float(i) / 23.0))
     label("勇者傳說", Vector2(0, 905), 104, Color(1, 0.92, 0.72), HORIZONTAL_ALIGNMENT_CENTER, 720, 10)
     label("～ 羈絆之光 ～", Vector2(0, 968), 42, CREAM, HORIZONTAL_ALIGNMENT_CENTER, 720, 6)
     label("台灣環島17站・完整版", Vector2(0, 1018), 30, Color(1, 0.9, 0.55), HORIZONTAL_ALIGNMENT_CENTER, 720, 5)
     if has_save():
-        add_btn(Rect2(150, 1026, 420, 80), "continue", "▶  繼續冒險", 40)
+        var cont_txt = "▶  繼續冒險"
+        if not save_peek.is_empty() and not D.is_empty():
+            var ps = clampi(int(save_peek.get("stage", 0)), 0, D["TW"].size() - 1)
+            cont_txt = "▶ 繼續冒險（%s）" % str(city(ps)["n"])
+        add_btn(Rect2(120, 1026, 480, 80), "continue", cont_txt, 38)
         add_btn(Rect2(150, 1118, 420, 80), "new", "新的冒險", 40)
     else:
         add_btn(Rect2(150, 1046, 420, 88), "new", "▶  開始冒險", 44)
@@ -712,7 +1307,7 @@ func draw_title():
         label("♪ 點一下畫面開啟音樂", Vector2(190, 64), 27, Color(1, 0.95, 0.7), HORIZONTAL_ALIGNMENT_CENTER, 340)
 
 func draw_create():
-    draw_texture_rect(tex.bg_title, Rect2(0, 0, 720, 1280), false)
+    draw_texture_rect(get_tex("bg_title"), Rect2(0, 0, 720, 1280), false)
     draw_rect(Rect2(0, 0, 720, 1280), Color(0.04, 0.07, 0.16, 0.55))
     panel(Rect2(36, 70, 648, 1130), Color(0.07, 0.11, 0.24, 0.94), GOLD, 28)
     label("創建勇者", Vector2(36, 150), 54, Color(1, 0.9, 0.55), HORIZONTAL_ALIGNMENT_CENTER, 648, 5)
@@ -792,7 +1387,7 @@ func draw_prop(o: Dictionary):
         return
     var sd: float = o["seed"]
     var pick = prop_for(o["kind"], sd)
-    var tx: Texture2D = tex["prop_" + pick[0]]
+    var tx: Texture2D = get_tex("prop_" + pick[0])
     var h: float = pick[1] * (0.92 + sd * 0.16)
     var w = h * tx.get_width() / tx.get_height()
     # 接地陰影（柔邊橢圓）
@@ -804,7 +1399,7 @@ func draw_map():
     var i = stage()
     var c = city(i)
     var th = c["th"]
-    var bg = tex.get("map_" + th, tex.bg_map)
+    var bg = get_tex("map_" + th) if has_tex_file("map_" + th) else get_tex("bg_map")
     # 大世界 2160x3840（3x3畫面），背景鏡像平鋪（邊緣連續無接縫），鏡頭跟隨
     for tx in range(3):
         for ty in range(3):
@@ -850,7 +1445,7 @@ func draw_map():
                 if th == "city": lm_pool = ["gate", "cityhouse", "temple", "lantern"]
                 elif th == "farm": lm_pool = ["mill", "temple", "gate", "lantern"]
                 elif th == "forest" or th == "mount": lm_pool = ["lantern", "gate", "temple", "pine"]
-                var ltx: Texture2D = tex["prop_" + lm_pool[j % lm_pool.size()]]
+                var ltx: Texture2D = get_tex("prop_" + lm_pool[j % lm_pool.size()])
                 var lh = 300.0
                 var lw = lh * ltx.get_width() / ltx.get_height()
                 draw_ellipse(p + Vector2(0, 8), Vector2(lw * 0.44, 24), Color(0.05, 0.1, 0.05, 0.2))
@@ -1173,21 +1768,8 @@ func monster_face(center: Vector2, w: float, height: float, dy := 0.0, angry := 
 
 func draw_monster(name: String, shape: String, cols, feet: Vector2, height: float, boss := false, flash := false, elite := false):
     # 精緻水彩精靈優先（平面幾何繪製只作未知形狀備援）
-    var smap = {"fish": "fish", "flyfish": "fish", "shrimp": "shrimp", "onion": "onion", "bowl": "bowl",
-        "bun": "bun", "ball": "bun", "cup": "cup", "fruit": "fruit", "sugarapple": "fruit", "bean": "fruit",
-        "sheep": "sheep", "monkey": "monkey", "lantern": "lantern", "balloon": "lantern", "zombie": "zombie",
-        "tower": "tower", "turtle": "turtle", "REdragon": "dragon", "REtbird": "dragon", "demon": "demon",
-        "trotter": "trotter", "wind": "wind", "cloud": "wind", "box": "box", "disc": "disc", "bullet": "disc",
-        "sausage": "sausage", "lion": "lion", "tree": "tree", "bigtree": "tree", "train": "train",
-        "jar": "jar", "puppet": "puppet", "chip": "chip", "plane": "plane", "gull": "plane",
-        "tetra": "tetra", "umbrella": "umbrella", "duck": "duck", "rock": "rock", "REgolem": "rock",
-        "egg": "bun", "leek": "onion"}
-    var mkey = smap.get(shape, "")
-    if name.contains("火雞肉飯"):
-        mkey = "turkeyrice"
-    elif name.contains("撒旦諾斯"):
-        mkey = "demon"
-    if mkey != "" and tex.has("mon_" + mkey):
+    var mkey = monster_tex_key(name, shape)
+    if mkey != "" and has_tex_file("mon_" + mkey):
         var cc = feet + Vector2(0, -height * 0.48)
         draw_ellipse(feet + Vector2(0, -4), Vector2(height * 0.4, 13), Color(0, 0, 0, 0.3))
         if boss:
@@ -1735,7 +2317,7 @@ func draw_battle():
     var th = "dark" if (battle_boss and i == 16) else c["th"]
     if th == "coast":
         th = "beach"
-    var bg = tex.get("battle_" + th, tex.bg_battle)
+    var bg = get_tex("battle_" + th) if has_tex_file("battle_" + th) else get_tex("bg_battle")
     var off = shake_off()
     draw_texture_rect(bg, Rect2(off - Vector2(24, 24), Vector2(768, 1328)), false)
     if battle_boss:
@@ -1769,13 +2351,6 @@ func draw_battle():
         if idx == target_idx and not busy:
             label("▼", feet + Vector2(-40, -eh - 78 + sin(t * 5.0) * 7.0), 40, Color(1, 0.85, 0.25), HORIZONTAL_ALIGNMENT_CENTER, 80, 5)
         btns.append({"r": Rect2(feet.x - 110, feet.y - eh, 220, eh), "id": "target_%d" % idx})
-    if slash_t > 0:
-        var sp = 1.0 - slash_t / 0.32
-        for k in range(3):
-            var a0 = lerpf(-2.35, -0.35, clamp(sp * 1.25 - k * 0.09, 0.0, 1.0))
-            var rr2 = 128.0 - k * 26.0
-            draw_arc(slash_pos, rr2, a0, a0 + 1.15, 28, Color(1, 0.95, 0.6, 0.95 * (1.0 - sp)), 13 - k * 3)
-            draw_arc(slash_pos, rr2, a0, a0 + 1.15, 28, Color(1, 1, 1, 0.95 * (1.0 - sp)), 4)
     # 隊伍（左下橫列）
     var members = party()
     while member_disp.size() < members.size():
@@ -1859,7 +2434,7 @@ func learned_skills(m: Dictionary) -> Array:
     return out
 
 func draw_ending():
-    draw_texture_rect(tex.bg_title, Rect2(0, 0, 720, 1280), false)
+    draw_texture_rect(get_tex("bg_title"), Rect2(0, 0, 720, 1280), false)
     draw_rect(Rect2(0, 0, 720, 1280), Color(0.04, 0.07, 0.16, 0.45))
     panel(Rect2(46, 300, 628, 560), Color(0.07, 0.11, 0.24, 0.95), GOLD, 28)
     label("台灣和平了！", Vector2(46, 410), 62, Color(1, 0.92, 0.6), HORIZONTAL_ALIGNMENT_CENTER, 628, 6)
@@ -1912,6 +2487,7 @@ func start_battle(boss: bool):
     overlay = ""
     target_idx = 0
     quiz_used_battle = false
+    save_game(true)  # 進戰鬥前自動存檔，閃退重進回到戰鬥前狀態
     sfx("quiz")
     begin_transition("battle", ("頭目 %s 出現！" % enemies[0]["name"]) if boss else ("野生%s出現！" % enemies[0]["name"]))
 
@@ -1952,25 +2528,25 @@ func calc_damage(atk: float, defv: float, powv: float, elem_a: String, elem_d: S
         dmg *= 1.7
     return [maxi(1, int(round(dmg))), crit]
 
-func hit_enemy(idx: int, dmg: int, crit: bool, who: String, magic := false):
+func hit_enemy(idx: int, dmg: int, crit: bool, who: String, magic := false, fx_done := false):
+    if idx < 0 or idx >= enemies.size():
+        return
     var e = enemies[idx]
     e["hp"] = int(e["hp"]) - dmg
     e["flash"] = 0.22
     e["kx"] = 64.0 if crit else 38.0
-    slash_t = 0.32
-    slash_pos = enemy_pos(idx) + Vector2(0, 40)
+    if not fx_done:
+        spawn_fx("hero_arc", enemy_pos(idx) + Vector2(0, 40), Color(1, 0.85, 0.35), Color.WHITE, 1.0, 0.45)
     add_trauma(0.62 if crit else 0.38)
     hitstop_t = 0.085 if crit else 0.05
     sfx("thump", -3, randf_range(0.92, 1.05))
     sfx("hit", -6, randf_range(0.95, 1.1))
     if crit:
         sfx("crit", -5)
-    burst(enemy_pos(idx) + Vector2(0, 30), Color(1, 0.85, 0.35) if crit else Color(1, 0.97, 0.85), 26 if crit else 15, 380 if crit else 280, 8, 620, 0.5)
-    if magic:
-        burst(enemy_pos(idx) + Vector2(0, 30), Color(0.65, 0.8, 1), 18, 240, 9, -120, 0.7)
+    burst(enemy_pos(idx) + Vector2(0, 30), Color(1, 0.85, 0.35) if crit else Color(1, 0.97, 0.85), 24 if crit else 13, 380 if crit else 280, 8, 620, 0.5, "spark")
     if int(e["hp"]) <= 0 and float(e.get("death_t", -1)) < 0:
         e["death_t"] = 0.0
-        burst(enemy_pos(idx) + Vector2(0, 40), Color(1, 1, 1, 0.9), 30, 320, 9, 300, 0.8)
+        burst(enemy_pos(idx) + Vector2(0, 40), Color(1, 1, 1, 0.9), 26, 320, 9, 300, 0.8, "star")
         sfx("pop", -4, 0.7)
     add_float(("暴擊 " if crit else "") + "-%d" % dmg, enemy_pos(idx) + Vector2(0, -190), Color(1, 0.85, 0.2) if crit else Color.WHITE, crit)
     log_text = "%s！%s 受到 %d 傷害" % [who, e["name"], dmg]
@@ -1986,8 +2562,8 @@ func tween_off(getter: Callable, setter: Callable, to: Vector2, dur: float, ease
         setter.call(from.lerp(to, e))
     setter.call(to)
 
-func ally_attack(powv: float, elem: String, who: String, all := false, magic := false, force_crit := false):
-    if cur_ally < 0 or alive_enemies().is_empty() or trans_t >= 0:
+func ally_attack(powv: float, elem: String, who: String, all := false, magic := false, force_crit := false, sid := ""):
+    if cur_ally < 0 or cur_ally >= party().size() or alive_enemies().is_empty() or trans_t >= 0:
         return
     var _t0 = Time.get_ticks_msec()
     var actor = cur_ally
@@ -1995,6 +2571,8 @@ func ally_attack(powv: float, elem: String, who: String, all := false, magic := 
     var st = member_stats(m)
     var atk = float(st["mag"] if magic else st["atk"])
     var crit_ch = 0.25 if m["cls"] == "thief" else 0.1
+    var style = member_style(m)
+    var sk: Dictionary = D["SK"].get(sid, {}) if sid != "" else {}
     var targets: Array = []
     if all:
         for idx in range(enemies.size()):
@@ -2005,34 +2583,53 @@ func ally_attack(powv: float, elem: String, who: String, all := false, magic := 
             target_idx = enemies.find(alive_enemies()[0])
         targets = [target_idx]
     var home := Vector2.ZERO
-    if magic:
-        # 施法：上浮蓄力 -> 光球飛向目標 -> 爆發
-        sfx("magic", -6)
+    var actor_feet = Vector2(92 + actor * 104, 958)
+    var ranged = magic or bool(style["ranged"])
+    if ranged:
+        # 遠程職業/夥伴（法師星芒、祭司聖印、獵人箭、莉娜火球、小芸水彈、菲兒羽箭）：蓄力 -> 投射物 -> 專屬爆發
+        sfx("magic" if magic else "whoosh", -6, 1.1 if magic else 1.35)
         await tween_off(func(): return actor_off.get(actor, Vector2.ZERO),
             func(v): actor_off[actor] = v, Vector2(0, -34), 0.2, 2.0)
-        burst(Vector2(92 + actor * 104, 830), Color(0.7, 0.85, 1), 16, 150, 8, -260, 0.6)
-        await get_tree().create_timer(0.1).timeout
-        sfx("whoosh", -6, 1.35)
+        var cast_col: Color = style["col"]
+        if sid != "":
+            cast_col = elem_colors(skill_elem(sid, sk, elem))[0]
+        burst(actor_feet + Vector2(0, -128), cast_col, 14, 150, 8, -260, 0.6, str(style["shape"]))
+        var proj_shape = str(style["shape"])
+        if sid != "":
+            proj_shape = elem_shape(skill_elem(sid, sk, elem))
         for idx in targets:
+            spawn_proj(actor_feet + Vector2(24, -128), enemy_pos(idx) + Vector2(0, 30), cast_col, style["col2"], proj_shape, 0.2)
+        await get_tree().create_timer(0.2).timeout
+        sfx("thump", -4, 1.05)
+        for idx in targets:
+            if sid != "":
+                spawn_skill_fx(m, sid, sk, actor_feet, enemy_pos(idx) + Vector2(0, 30), all)
+            else:
+                spawn_style_fx(m, actor_feet, enemy_pos(idx) + Vector2(0, 30))
             var r = calc_damage(atk, float(enemies[idx]["def"]), powv, elem, str(enemies[idx].get("elem", "")), 1.0 if force_crit else crit_ch)
-            hit_enemy(idx, r[0], r[1], who, true)
+            hit_enemy(idx, r[0], r[1], who, true, true)
         await get_tree().create_timer(0.16).timeout
         await tween_off(func(): return actor_off.get(actor, Vector2.ZERO),
             func(v): actor_off[actor] = v, home, 0.2, 2.0)
         last_attack_dur = (Time.get_ticks_msec() - _t0) / 1000.0
     else:
-        # 普攻/物理技：後撤蓄力 -> 突進揮砍 -> 命中頓幀 -> 回位（總約0.7s）
+        # 近戰（勇者光斬、騎士十字斬、盜賊殘影、巴恩大地斬、阿影影縫）：後撤蓄力 -> 突進 -> 專屬斬擊 -> 回位
         var tp = enemy_pos(targets[0])
-        var feet_home = Vector2(92 + actor * 104, 958)
         await tween_off(func(): return actor_off.get(actor, Vector2.ZERO),
             func(v): actor_off[actor] = v, Vector2(-26, 6), 0.13, 2.0)
         sfx("whoosh", -5, randf_range(1.0, 1.12))
-        var dash_to = (tp + Vector2(-150, 130)) - feet_home
+        if str(style["kind"]) == "thief_shadow" or str(style["kind"]) == "shadow_x":
+            burst(actor_feet + Vector2(0, -80), style["col2"], 12, 120, 9, -40, 0.5, "circle")
+        var dash_to = (tp + Vector2(-150, 130)) - actor_feet
         await tween_off(func(): return actor_off.get(actor, Vector2.ZERO),
             func(v): actor_off[actor] = v, dash_to, 0.15, 1.4)
         for idx in targets:
+            if sid != "":
+                spawn_skill_fx(m, sid, sk, actor_feet, enemy_pos(idx) + Vector2(0, 30), all)
+            else:
+                spawn_style_fx(m, actor_feet, enemy_pos(idx) + Vector2(0, 30))
             var r = calc_damage(atk, float(enemies[idx]["def"]), powv, elem, str(enemies[idx].get("elem", "")), 1.0 if force_crit else crit_ch)
-            hit_enemy(idx, r[0], r[1], who)
+            hit_enemy(idx, r[0], r[1], who, false, true)
         await get_tree().create_timer(0.15).timeout
         await tween_off(func(): return actor_off.get(actor, Vector2.ZERO),
             func(v): actor_off[actor] = v, home, 0.24, 2.2)
@@ -2070,7 +2667,7 @@ func do_skill(sid: String):
         "phys", "mag":
             var hits = int(sk.get("hits", 1))
             for h in range(hits):
-                await ally_attack(float(sk["pow"]), str(sk.get("elem", m["elem"])), "%s %s" % [m["name"], sk["n"]], sk["tgt"] == "all", sk["type"] == "mag")
+                await ally_attack(float(sk["pow"]), str(sk.get("elem", m["elem"])), "%s %s" % [m["name"], sk["n"]], sk["tgt"] == "all", sk["type"] == "mag", false, sid)
                 if h < hits - 1:
                     await get_tree().create_timer(0.08).timeout
             if sk.has("steal") and randf() < 0.6:
@@ -2080,6 +2677,7 @@ func do_skill(sid: String):
         "heal":
             sfx("heal")
             var amount = int(s["mag"] * float(sk["pow"]) + float(sk.get("flat", 0)))
+            var heal_target_idx := 0
             if sk["tgt"] == "allies":
                 for mm in party():
                     if int(mm["hp"]) > 0:
@@ -2090,18 +2688,25 @@ func do_skill(sid: String):
                 for mm in party():
                     if int(mm["hp"]) > 0 and int(mm["hp"]) < int(target["hp"]):
                         target = mm
+                heal_target_idx = party().find(target)
                 target["hp"] = mini(member_stats(target)["maxhp"], int(target["hp"]) + amount)
                 log_text = "%s %s！%s 回復 %d" % [m["name"], sk["n"], target["name"], amount]
             add_float("+" + str(amount), Vector2(240, 700), Color(0.5, 1, 0.6), true)
-            for j in range(party().size()):
-                burst(Vector2(92 + j * 104, 900), Color(0.55, 1, 0.65), 12, 130, 8, -320, 0.8)
+            if sk["tgt"] == "allies":
+                for j in range(party().size()):
+                    if int(party()[j]["hp"]) > 0:
+                        spawn_heal_fx(Vector2(92 + j * 104, 880), true)
+            else:
+                spawn_heal_fx(Vector2(92 + heal_target_idx * 104, 880))
         "revive":
             sfx("heal")
             var revived = false
-            for mm in party():
+            for j in range(party().size()):
+                var mm = party()[j]
                 if int(mm["hp"]) <= 0:
                     mm["hp"] = member_stats(mm)["maxhp"] / 2
                     log_text = "%s 復活了！" % mm["name"]
+                    spawn_heal_fx(Vector2(92 + j * 104, 880), true, true)
                     revived = true
                     break
             if not revived:
@@ -2110,6 +2715,12 @@ func do_skill(sid: String):
             sfx("heal")
             m["buff_def"] = int(m.get("buff_def", 0)) + 1
             log_text = "%s %s！防禦提升" % [m["name"], sk["n"]]
+            if sk["tgt"] == "allies":
+                for j in range(party().size()):
+                    if int(party()[j]["hp"]) > 0:
+                        spawn_buff_fx(Vector2(92 + j * 104, 880), Color(1, 0.88, 0.45) if sid == "bless" else Color(0.55, 0.85, 1))
+            else:
+                spawn_buff_fx(Vector2(92 + cur_ally * 104, 880))
     after_ally_action()
 
 func do_item(id: String):
@@ -2122,7 +2733,7 @@ func do_item(id: String):
         return
     G["items"][id] = int(G["items"][id]) - 1
     sfx("heal")
-    burst(Vector2(92 + cur_ally * 104, 880), Color(0.55, 1, 0.65), 16, 150, 8, -300, 0.8)
+    spawn_heal_fx(Vector2(92 + cur_ally * 104, 880))
     if id == "elixir":
         for mm in party():
             var s = member_stats(mm)
@@ -2190,7 +2801,7 @@ func answer_quiz(idx: int):
         quiz_streak += 1
         sfx("quiz")
         log_text = "答對了！%s" % quiz_cur["explain"]
-        await ally_attack(2.3, "light", m["name"] + " 考題暴擊", false, true, true)
+        await ally_attack(2.3, "light", m["name"] + " 考題暴擊", false, true, true, "flash")
         if quiz_streak >= 5:
             quiz_streak = 0
             var treasures = ["tw", "twm", "twb", "twd", "ts", "ta", "th", "tb"]
@@ -2220,7 +2831,8 @@ func yaya_assist():
         sfx("whoosh", -8, 1.5)
         var yto = (enemy_pos(idx) + Vector2(-120, 150)) - Vector2(648, 958)
         await tween_off(func(): return yaya_off, func(v): yaya_off = v, yto, 0.16, 1.4)
-        hit_enemy(idx, dmg, false, "芽芽撲咬")
+        spawn_yaya_fx(enemy_pos(idx) + Vector2(0, 30))
+        hit_enemy(idx, dmg, false, "芽芽撲咬", false, true)
         add_float("汪！", Vector2(600, 740), Color(1, 0.8, 0.5), true)
         await get_tree().create_timer(0.12).timeout
         await tween_off(func(): return yaya_off, func(v): yaya_off = v, Vector2.ZERO, 0.22, 2.2)
@@ -2229,7 +2841,7 @@ func yaya_assist():
         G["gold"] = int(G["gold"]) + g
         log_text = "芽芽在草叢裡找到 %d G！" % g
         add_float("+%dG" % g, Vector2(600, 740), Color(1, 0.9, 0.4), true)
-        burst(Vector2(648, 880), Color(1, 0.88, 0.35), 14, 170, 7, -200, 0.7)
+        burst(Vector2(648, 880), Color(1, 0.88, 0.35), 14, 170, 7, -200, 0.7, "coin")
         sfx("coin")
     else:
         for mm in party():
@@ -2237,6 +2849,9 @@ func yaya_assist():
                 mm["hp"] = mini(member_stats(mm)["maxhp"], int(mm["hp"]) + 12 + stage() * 2)
         log_text = "芽芽搖尾巴打氣，全員回復！"
         sfx("heal")
+        for j in range(party().size()):
+            if int(party()[j]["hp"]) > 0:
+                spawn_heal_fx(Vector2(92 + j * 104, 880))
     G["bond"] = bond + 1
 
 func hurt_member(tidx: int, dmg: int, crit: bool):
@@ -2249,7 +2864,7 @@ func hurt_member(tidx: int, dmg: int, crit: bool):
     hitstop_t = max(hitstop_t, 0.07 if crit else 0.045)
     sfx("thump", -5, 0.85)
     sfx("hurt", -8, randf_range(0.95, 1.05))
-    burst(Vector2(92 + tidx * 104, 880), Color(1, 0.55, 0.5), 14, 260, 7, 560, 0.45)
+    burst(Vector2(92 + tidx * 104, 880), Color(1, 0.55, 0.5), 13, 260, 7, 560, 0.45, "spark")
     add_float("-%d" % dmg, Vector2(92 + tidx * 104, 740), Color(1, 0.45, 0.45), crit)
     # 受擊後彈回（非同步，不擋流程）
     _spring_back(tidx)
@@ -2291,7 +2906,7 @@ func enemy_turn():
                 e["hp"] = mini(int(e["maxhp"]), int(e["hp"]) + 120)
                 log_text = "%s %s，回復了！" % [e["name"], skill["n"]]
                 sfx("heal", -6)
-                burst(enemy_pos(eidx) + Vector2(0, 60), Color(0.55, 1, 0.65), 16, 140, 8, -300, 0.8)
+                spawn_heal_fx(enemy_pos(eidx) + Vector2(0, 40))
                 add_float("+120", enemy_pos(eidx) + Vector2(0, -160), Color(0.5, 1, 0.6), true)
                 await get_tree().create_timer(0.55).timeout
             elif skill != null and skill["tgt"] == "all":
@@ -2301,6 +2916,9 @@ func enemy_turn():
                     func(v): e["lunge_off"] = v, Vector2(0, -56), 0.24, 2.0)
                 add_trauma(0.7)
                 sfx("thump", -2, 0.75)
+                var skill_elem_name = "thunder" if str(skill["n"]).contains("雷") else str(skill.get("elem", e.get("elem", "dark")))
+                for ti2 in alive_party():
+                    spawn_elem_fx(skill_elem_name, Vector2(92 + ti2 * 104, 880), true)
                 for ti in alive_party():
                     var mm = party()[ti]
                     var r = calc_damage(float(e["mag"] if skill["type"] == "mag" else e["atk"]), float(member_stats(mm)["def"]), float(skill["pow"]), str(skill.get("elem", e.get("elem", ""))), str(mm["elem"]), 0.05)
@@ -2330,6 +2948,12 @@ func enemy_turn():
                     await tween_off(func(): return yaya_off, func(v): yaya_off = v, Vector2.ZERO, 0.24, 2.2)
                 else:
                     log_text = "%s %s！%s 受到 %d 傷害" % [e["name"], skill["n"] if skill != null else "攻擊", m["name"], dmg]
+                    if skill != null:
+                        var se = "thunder" if str(skill["n"]).contains("雷") else str(skill.get("elem", e.get("elem", "dark")))
+                        spawn_elem_fx(se, Vector2(92 + tidx * 104, 880))
+                    else:
+                        var ec = elem_colors(str(e.get("elem", "dark")))
+                        spawn_fx("yaya_claw", Vector2(92 + tidx * 104, 880), ec[0], ec[1], 0.95, 0.42)
                     hurt_member(tidx, dmg, r[1])
                 await get_tree().create_timer(0.16).timeout
                 await tween_off(func(): return e.get("lunge_off", Vector2.ZERO),
@@ -2392,7 +3016,7 @@ func battle_win():
     # 勝利慶祝：彩帶 + 經驗/金幣跳字 + 升級光柱
     sfx("win", -3)
     for k in range(3):
-        burst(Vector2(140 + k * 220, 420), [Color(1, 0.85, 0.3), Color(0.5, 0.9, 1), Color(1, 0.6, 0.75)][k], 34, 420, 8, 640, 1.0)
+        burst(Vector2(140 + k * 220, 420), [Color(1, 0.85, 0.3), Color(0.5, 0.9, 1), Color(1, 0.6, 0.75)][k], 30, 420, 8, 640, 1.0, "star")
     add_float("+%d EXP" % total_exp, Vector2(360, 560), Color(0.65, 0.95, 1), true)
     add_float("+%d G" % total_gold, Vector2(360, 640), Color(1, 0.9, 0.4), true)
     log_text = "勝利！獲得 %d 經驗、%d G" % [total_exp, total_gold]
@@ -2400,7 +3024,8 @@ func battle_win():
         await get_tree().create_timer(0.45).timeout
         sfx("levelup", -3)
         for j in range(party().size()):
-            burst(Vector2(92 + j * 104, 900), Color(1, 0.88, 0.35), 26, 190, 9, -460, 1.0)
+            spawn_fx("priest_seal", Vector2(92 + j * 104, 880), Color(1, 0.88, 0.35), Color.WHITE, 0.9, 0.8)
+            burst(Vector2(92 + j * 104, 900), Color(1, 0.88, 0.35), 20, 190, 9, -460, 1.0, "star")
             add_float("LEVEL UP!", Vector2(92 + j * 104, 720), Color(1, 0.88, 0.3), true)
         pages.append("\n".join(level_msgs))
     await get_tree().create_timer(0.85).timeout
@@ -2808,6 +3433,7 @@ func on_button(id: String):
             yaya_pos = Vector2.ZERO
             overlay = ""
             var c = city(dest)
+            trim_tex_cache()
             save_game(true)
             show_dialog(["抵達【%s・%s】\n%s" % [c["n"], c["town"], c["td"]]])
         else:
@@ -2873,6 +3499,140 @@ func gear_score(gid: String) -> int:
     for k in D["GEAR"][gid]["st"]:
         total += int(D["GEAR"][gid]["st"][k])
     return total
+
+# ---------- QC：特效展示 + 記憶體/長時間模擬 ----------
+func qc_setup_party():
+    create_cls = "hero"
+    new_game()
+    dialog_pages = []
+    party()[0]["lv"] = 20
+    party().append(new_member("barn", "巴恩", "knight", "earth", 20))
+    party().append(new_member("yun", "小芸", "priest", "water", 20))
+    party().append(new_member("lina", "莉娜", "mage", "fire", 20))
+    party().append(new_member("shadow", "阿影", "thief", "dark", 20))
+    party().append(new_member("fei", "菲兒", "hunter", "wind", 20))
+    for m in party():
+        var s = member_stats(m)
+        m["hp"] = s["maxhp"]
+        m["mp"] = s["maxmp"]
+
+func qc_fx():
+    print("QC-FX data TW=", D["TW"].size(), " EN=", D["EN"].size(), " SK=", D["SK"].size())
+    await get_tree().create_timer(0.5).timeout
+    qc_setup_party()
+    state = "battle"
+    battle_stage = 12
+    battle_boss = false
+    enemies = []
+    busy = true
+    cur_ally = -1
+    log_text = "特效展示"
+    trim_tex_cache()
+    var spots = [Vector2(185, 345), Vector2(535, 345), Vector2(185, 655), Vector2(535, 655)]
+    var hero_m = party()[0]
+    var groups = [
+        [["勇者・光之斬", "style", hero_m], ["騎士・金十字斬", "style", new_member("hero", "騎士", "knight", "earth", 20)], ["法師・紫星芒", "style", new_member("hero", "法師", "mage", "fire", 20)], ["祭司・金光聖印", "style", new_member("hero", "祭司", "priest", "water", 20)]],
+        [["盜賊・暗影殘像", "style", new_member("hero", "盜賊", "thief", "dark", 20)], ["獵人・綠箭矢", "style", new_member("hero", "獵人", "hunter", "wind", 20)], ["巴恩・大地重斬", "style", party()[1]], ["小芸・水藍漣漪", "style", party()[2]]],
+        [["莉娜・火焰爆裂", "style", party()[3]], ["阿影・影縫X斬", "style", party()[4]], ["菲兒・風羽箭", "style", party()[5]], ["芽芽・爪痕汪", "yaya", null]],
+        [["火・火柱爆炸", "elem", "fire"], ["水・冰晶水浪", "elem", "water"], ["風・旋風葉刃", "elem", "wind"], ["土・岩石尖刺", "elem", "earth"]],
+        [["光・法陣光柱", "elem", "light"], ["暗・暗影漩渦", "elem", "dark"], ["雷・閃電鏈", "elem", "thunder"], ["治癒・綠金光塵", "heal", ""]],
+    ]
+    for gi in range(groups.size()):
+        fx = []
+        parts = []
+        for k in range(4):
+            var item = groups[gi][k]
+            match str(item[1]):
+                "style": spawn_style_fx(item[2], spots[k] + Vector2(-120, 160), spots[k], true, str(item[0]))
+                "yaya": spawn_yaya_fx(spots[k], str(item[0])); add_float("汪！", spots[k] + Vector2(0, -120), Color(1, 0.8, 0.5), true)
+                "elem": spawn_elem_fx(str(item[2]), spots[k], true, str(item[0]))
+                "heal": spawn_heal_fx(spots[k], true, false, str(item[0]))
+        await get_tree().create_timer(0.16).timeout
+        await shot("qc-fx-%d.png" % (gi + 1))
+        print("QC-FX group ", gi + 1, " fx=", fx.size(), " parts=", parts.size(), " tex=", tex.size(), " vram=", snappedf(tex_est_vram(), 0.01))
+        await get_tree().create_timer(0.55).timeout
+    # 全體技：隕石 + 箭雨
+    fx = []
+    parts = []
+    spawn_skill_fx(party()[3], "meteor", D["SK"]["meteor"], Vector2(360, 880), Vector2(360, 460), true, "隕石術・全體")
+    spawn_skill_fx(party()[5], "barrage", D["SK"]["barrage"], Vector2(360, 880), Vector2(360, 460), true, "萬箭齊發・全體")
+    await get_tree().create_timer(0.18).timeout
+    await shot("qc-fx-6.png")
+    print("QC-FX all-target parts=", parts.size(), " parts_peak=", parts_peak, " fx_peak=", fx_peak)
+    print("QC-FX DONE tex=", tex.size(), " vram_mb=", snappedf(tex_est_vram(), 0.01), " nodes=", get_tree().get_node_count())
+    get_tree().quit()
+
+func qc_mem():
+    print("QC-MEM start tex=", tex.size(), " vram_mb=", snappedf(tex_est_vram(), 0.01), " nodes=", get_tree().get_node_count())
+    await get_tree().create_timer(0.5).timeout
+    qc_setup_party()
+    var peak_tex := 0
+    var peak_vram := 0.0
+    # 17 站地圖全走一遍（切城市釋放舊紋理）
+    for i in range(17):
+        G["stage"] = i
+        state = "map"
+        overlay = ""
+        dialog_pages = []
+        hero_pos = Vector2(1080, 2200)
+        cam_init = false
+        trim_tex_cache()
+        await get_tree().create_timer(0.22).timeout
+        peak_tex = maxi(peak_tex, tex.size())
+        peak_vram = maxf(peak_vram, tex_est_vram())
+        print("QC-MEM map stage=", i, " ", city(i)["n"], " tex=", tex.size(), " vram_mb=", snappedf(tex_est_vram(), 0.01))
+    # 連續 20 場戰鬥（每場用不同角色普攻+技能，含頭目）
+    var nodes_before = get_tree().get_node_count()
+    for b in range(20):
+        G["stage"] = b % 17
+        state = "map"
+        dialog_pages = []
+        for m in party():
+            var s = member_stats(m)
+            m["hp"] = s["maxhp"]
+            m["mp"] = s["maxmp"]
+        while trans_t >= 0:
+            await get_tree().create_timer(0.1).timeout
+        start_battle(b % 5 == 4)
+        await get_tree().create_timer(1.25).timeout
+        if state != "battle":
+            print("QC-MEM battle ", b, " FAILED to enter state=", state)
+            continue
+        for e in enemies:
+            e["hp"] = 1
+        cur_ally = b % party().size()
+        ally_queue = []
+        busy = false
+        if b % 2 == 0:
+            do_attack()
+        else:
+            var skills = learned_skills(party()[cur_ally])
+            do_skill(skills[skills.size() - 1])
+        var waited := 0.0
+        while state == "battle" and waited < 8.0:
+            await get_tree().create_timer(0.25).timeout
+            waited += 0.25
+            if state == "battle" and not busy and cur_ally >= 0:
+                for e in enemies:
+                    if int(e["hp"]) > 0:
+                        e["hp"] = 1
+                do_attack()
+        dialog_pages = []
+        peak_tex = maxi(peak_tex, tex.size())
+        peak_vram = maxf(peak_vram, tex_est_vram())
+        print("QC-MEM battle ", b + 1, "/20 state=", state, " tex=", tex.size(), " vram_mb=", snappedf(tex_est_vram(), 0.01),
+            " parts=", parts.size(), " fx=", fx.size(), " nodes=", get_tree().get_node_count(), " sfx_cache=", sfx_cache.size())
+    # 粒子/特效壓力：同時放滿
+    for k in range(12):
+        spawn_elem_fx(["fire", "water", "wind", "earth", "light", "dark", "thunder"][k % 7], Vector2(120 + (k % 4) * 160, 300 + (k / 4) * 220), true)
+    print("QC-MEM stress parts=", parts.size(), " (cap ", PARTS_MAX, ") fx=", fx.size(), " (cap ", FX_MAX, ")")
+    await get_tree().create_timer(1.0).timeout
+    print("QC-MEM DONE peak_tex=", peak_tex, " peak_vram_mb=", snappedf(peak_vram, 0.01),
+        " tex_peak_count=", tex_peak_count, " tex_peak_vram_mb=", snappedf(tex_peak_vram, 0.01),
+        " parts_peak=", parts_peak, " fx_peak=", fx_peak,
+        " nodes_before=", nodes_before, " nodes_after=", get_tree().get_node_count(),
+        " sfx_cache=", sfx_cache.size(), " save_exists=", has_save())
+    get_tree().quit()
 
 # ---------- QC 模擬 ----------
 func qc():
