@@ -19,6 +19,9 @@ var slash_pos := Vector2.ZERO
 var busy := false
 var log_text := ""
 var music_name := ""
+var audio_unlocked := false
+var music_on := true
+var sfx_on := true
 # 主角建立
 var create_name_idx := 0
 var custom_name := ""
@@ -94,12 +97,14 @@ func _ready():
     tex["monster"] = load("res://assets/monster2.png")
     tex["grandma"] = load("res://assets/npc_grandma.png")
     tex["elder"] = load("res://assets/npc_elder.png")
+    for pn in ["house1", "shophouse", "farmhouse", "cityhouse", "stall1", "stall2", "banyan", "palm", "sakura", "pine", "bamboo", "rock", "pond", "temple", "lighthouse", "lantern", "gate", "mill"]:
+        tex["prop_" + pn] = load("res://assets/prop_%s.png" % pn)
     play_music("bgm_title")
     if "--qc" in OS.get_cmdline_user_args():
         qc()
 
 func play_music(n: String):
-    if music_name == n:
+    if music_name == n and $Music.playing:
         return
     music_name = n
     var s = load("res://audio/%s.wav" % n)
@@ -108,12 +113,26 @@ func play_music(n: String):
         s.loop_begin = 0
         s.loop_end = int(s.get_length() * s.mix_rate)
     $Music.stream = s
-    $Music.volume_db = -8
-    $Music.play()
+    $Music.volume_db = -3
+    if music_on:
+        $Music.play()
 
 func sfx(n: String):
+    if not sfx_on:
+        return
     $Sfx.stream = load("res://audio/%s.wav" % n)
+    $Sfx.volume_db = -2
     $Sfx.play()
+
+# Web 音訊需使用者手勢解鎖：首次點擊/觸控就重播音樂+確認音
+func unlock_audio():
+    if audio_unlocked:
+        return
+    audio_unlocked = true
+    var keep = music_name
+    music_name = ""
+    play_music(keep if keep != "" else "bgm_title")
+    sfx("click")
 
 # ---------- 資料存取 ----------
 func city(i: int) -> Dictionary:
@@ -242,7 +261,7 @@ func show_dialog(pages: Array, choices: Array = [], cb := "", ctx := {}):
 func dialog_next():
     if dialog_pages.size() > 1:
         dialog_pages.pop_front()
-        sfx("click")
+        sfx("dialog")
     elif dialog_choices.size() > 0:
         pass  # 等選項
     else:
@@ -444,11 +463,15 @@ func draw_title():
     label("～ 羈絆之光 ～", Vector2(0, 968), 42, CREAM, HORIZONTAL_ALIGNMENT_CENTER, 720, 6)
     label("台灣環島17站・完整版", Vector2(0, 1018), 30, Color(1, 0.9, 0.55), HORIZONTAL_ALIGNMENT_CENTER, 720, 5)
     if has_save():
-        add_btn(Rect2(150, 1046, 420, 84), "continue", "▶  繼續冒險", 42)
-        add_btn(Rect2(150, 1146, 420, 84), "new", "新的冒險", 42)
+        add_btn(Rect2(150, 1026, 420, 80), "continue", "▶  繼續冒險", 40)
+        add_btn(Rect2(150, 1118, 420, 80), "new", "新的冒險", 40)
     else:
-        add_btn(Rect2(150, 1066, 420, 92), "new", "▶  開始冒險", 44)
-        label("音樂請開聲音", Vector2(0, 1218), 27, Color(1, 1, 1, 0.9), HORIZONTAL_ALIGNMENT_CENTER, 720, 4)
+        add_btn(Rect2(150, 1046, 420, 88), "new", "▶  開始冒險", 44)
+    add_btn(Rect2(110, 1210, 240, 56), "toggle_music", "♪ 音樂：" + ("開" if music_on else "關"), 28)
+    add_btn(Rect2(370, 1210, 240, 56), "toggle_sfx", "音效：" + ("開" if sfx_on else "關"), 28)
+    if not audio_unlocked:
+        panel(Rect2(190, 28, 340, 54), Color(0.07, 0.11, 0.24, 0.85), GOLD, 27)
+        label("♪ 點一下畫面開啟音樂", Vector2(190, 64), 27, Color(1, 0.95, 0.7), HORIZONTAL_ALIGNMENT_CENTER, 340)
 
 func draw_create():
     draw_texture_rect(tex.bg_title, Rect2(0, 0, 720, 1280), false)
@@ -498,60 +521,46 @@ func mats_have(i: int) -> int:
             n += 1
     return n
 
+func prop_for(kind: String, sd: float) -> Array:
+    # 依城市主題選水彩素材，回傳 [素材名, 高度]
+    var th = city(stage())["th"]
+    var idx = int(sd * 97.0)
+    match kind:
+        "house":
+            var pool = ["house1", "farmhouse", "shophouse"]
+            if th == "city": pool = ["cityhouse", "shophouse", "house1"]
+            elif th == "old": pool = ["shophouse", "house1", "temple"]
+            elif th == "coast" or th == "beach": pool = ["house1", "lighthouse", "farmhouse"]
+            elif th == "farm": pool = ["farmhouse", "mill", "house1"]
+            elif th == "mount" or th == "forest": pool = ["farmhouse", "house1", "gate"]
+            return [pool[idx % pool.size()], 320.0]
+        "stall":
+            return [["stall1", "stall2"][idx % 2], 285.0]
+        "tree":
+            var pool = ["banyan", "pine", "sakura"]
+            if th == "beach" or th == "coast": pool = ["palm", "banyan", "palm"]
+            elif th == "forest" or th == "mount": pool = ["pine", "bamboo", "banyan"]
+            elif th == "farm" or th == "lake": pool = ["banyan", "sakura", "bamboo"]
+            return [pool[idx % pool.size()], 330.0]
+        "rock":
+            return ["rock", 270.0]
+        "pond":
+            return ["pond", 300.0]
+    return ["house1", 320.0]
+
 func draw_prop(o: Dictionary):
     var p: Vector2 = o["pos"] - cam
-    if p.x < -320 or p.x > 1040 or p.y < -380 or p.y > 1600:
+    if p.x < -340 or p.x > 1060 or p.y < -420 or p.y > 1620:
         return
     var sd: float = o["seed"]
-    match o["kind"]:
-        "house":
-            draw_ellipse(p + Vector2(0, 6), Vector2(150, 26), Color(0, 0, 0, 0.25))
-            var wall = Color.from_hsv(fmod(0.08 + sd * 0.5, 1.0), 0.28, 0.96)
-            draw_rect(Rect2(p.x - 125, p.y - 150, 250, 150), wall)
-            draw_rect(Rect2(p.x - 125, p.y - 150, 250, 150), Color(0.35, 0.22, 0.12), false, 5)
-            var roof = PackedVector2Array([p + Vector2(-150, -145), p + Vector2(0, -245), p + Vector2(150, -145)])
-            draw_colored_polygon(roof, Color.from_hsv(fmod(0.02 + sd * 0.12, 1.0), 0.72, 0.62))
-            draw_rect(Rect2(p.x - 34, p.y - 92, 68, 92), Color(0.42, 0.26, 0.14))
-            draw_circle(p + Vector2(20, -46), 6, Color(1, 0.85, 0.3))
-            for dx in [-82, 62]:
-                draw_rect(Rect2(p.x + dx, p.y - 122, 52, 52), Color(0.62, 0.85, 0.95))
-                draw_rect(Rect2(p.x + dx, p.y - 122, 52, 52), Color(0.35, 0.22, 0.12), false, 4)
-        "stall":
-            draw_ellipse(p + Vector2(0, 6), Vector2(120, 22), Color(0, 0, 0, 0.25))
-            draw_rect(Rect2(p.x - 100, p.y - 78, 200, 78), Color(0.62, 0.42, 0.24))
-            for i in range(6):
-                var col = Color(0.9, 0.3, 0.25) if i % 2 == 0 else Color(0.98, 0.95, 0.88)
-                var aw = PackedVector2Array([p + Vector2(-118 + i * 40, -118), p + Vector2(-78 + i * 40, -118), p + Vector2(-88 + i * 40, -74), p + Vector2(-128 + i * 40, -74)])
-                draw_colored_polygon(aw, col)
-            for i in range(7):
-                draw_circle(p + Vector2(-78 + i * 26, -88), 13, Color.from_hsv(fmod(0.02 + sd * 0.2 + i * 0.045, 1.0), 0.62, 0.9))
-        "tree":
-            draw_ellipse(p + Vector2(0, 4), Vector2(78, 18), Color(0, 0, 0, 0.25))
-            draw_rect(Rect2(p.x - 15, p.y - 118, 30, 118), Color(0.42, 0.28, 0.16))
-            var g = Color.from_hsv(0.3 + sd * 0.06, 0.62, 0.5)
-            for i in range(42):
-                var lp = p + Vector2(sin(sd * 90 + i * 2.39) * 92, -162 + cos(sd * 71 + i * 1.83) * 78)
-                draw_circle(lp, 24 + (i % 4) * 7, Color.from_hsv(0.29 + (i % 5) * 0.012, 0.58, 0.42 + (i % 4) * 0.09))
-            for i in range(6):
-                draw_circle(p + Vector2(sin(sd * 40 + i * 2.4) * 72, -150 + cos(sd * 31 + i * 1.7) * 58), 9, Color(0.95, 0.45, 0.3))
-        "rock":
-            draw_ellipse(p + Vector2(0, 6), Vector2(92, 20), Color(0, 0, 0, 0.25))
-            var pts = PackedVector2Array([p + Vector2(-88, 0), p + Vector2(-58, -82), p + Vector2(-8, -128), p + Vector2(56, -96), p + Vector2(90, 0)])
-            draw_colored_polygon(pts, Color(0.55, 0.57, 0.6))
-            var pts2 = PackedVector2Array([p + Vector2(-8, -128), p + Vector2(56, -96), p + Vector2(90, 0), p + Vector2(10, 0)])
-            draw_colored_polygon(pts2, Color(0.42, 0.44, 0.48))
-            draw_line(p + Vector2(-40, -70), p + Vector2(-12, -30), Color(0.3, 0.32, 0.35), 5)
-            draw_ellipse(p + Vector2(-30, -108), Vector2(34, 13), Color(0.35, 0.62, 0.32, 0.8))
-        "pond":
-            draw_ellipse(p, Vector2(196, 102), Color(0.55, 0.48, 0.34, 0.85))
-            draw_ellipse(p, Vector2(184, 92), Color(0.22, 0.55, 0.76, 0.88))
-            draw_ellipse(p + Vector2(-30, -16), Vector2(130, 58), Color(0.45, 0.78, 0.92, 0.75))
-            for i in range(5):
-                var rp = p + Vector2(sin(sd * 50 + i * 2.1) * 110, cos(sd * 37 + i * 1.9) * 44)
-                draw_arc(rp, 20 + i * 5, 0.2, PI - 0.2, 20, Color(1, 1, 1, 0.55), 3)
-            for i in range(4):
-                draw_ellipse(p + Vector2(-110 + i * 68, 34 - (i % 2) * 58), Vector2(26, 11), Color(0.3, 0.66, 0.36))
-                draw_circle(p + Vector2(-110 + i * 68, 26 - (i % 2) * 58), 8, Color(0.98, 0.65, 0.8))
+    var pick = prop_for(o["kind"], sd)
+    var tx: Texture2D = tex["prop_" + pick[0]]
+    var h: float = pick[1] * (0.92 + sd * 0.16)
+    var w = h * tx.get_width() / tx.get_height()
+    # 接地陰影（柔邊橢圓）
+    draw_ellipse(p + Vector2(0, 8), Vector2(w * 0.44, 24), Color(0.05, 0.1, 0.05, 0.18))
+    draw_ellipse(p + Vector2(0, 6), Vector2(w * 0.36, 17), Color(0.05, 0.1, 0.05, 0.22))
+    draw_texture_rect(tx, Rect2(p.x - w / 2, p.y - h + 14, w, h), false)
 
 func draw_map():
     var i = stage()
@@ -599,12 +608,19 @@ func draw_map():
                 var p = LM_POS[j] - cam
                 if p.x < -220 or p.x > 940 or p.y < -260 or p.y > 1500: continue
                 var done = G.get("lm_done", {}).has("%d_%d" % [i, j])
-                draw_ellipse(p + Vector2(0, 8), Vector2(62, 18), Color(0, 0, 0, 0.28))
-                draw_circle(p + Vector2(0, -52), 52, Color(accent, 0.4 if done else 0.82))
-                draw_arc(p + Vector2(0, -52), 52, 0, TAU, 44, GOLD, 4)
-                draw_rect(Rect2(p.x - 9, p.y - 52, 18, 58), Color(0.45, 0.3, 0.16))
-                label("★" if not done else "✓", p + Vector2(-40, -36), 46, Color.WHITE, HORIZONTAL_ALIGNMENT_CENTER, 80, 5)
-                nameplate(p + Vector2(0, -132), c["lm"][j]["n"], 25)
+                var lm_pool = ["temple", "gate", "lighthouse", "lantern"]
+                if th == "city": lm_pool = ["gate", "cityhouse", "temple", "lantern"]
+                elif th == "farm": lm_pool = ["mill", "temple", "gate", "lantern"]
+                elif th == "forest" or th == "mount": lm_pool = ["lantern", "gate", "temple", "pine"]
+                var ltx: Texture2D = tex["prop_" + lm_pool[j % lm_pool.size()]]
+                var lh = 300.0
+                var lw = lh * ltx.get_width() / ltx.get_height()
+                draw_ellipse(p + Vector2(0, 8), Vector2(lw * 0.44, 24), Color(0.05, 0.1, 0.05, 0.2))
+                draw_texture_rect(ltx, Rect2(p.x - lw / 2, p.y - lh + 14, lw, lh), false, Color(1, 1, 1, 0.75 if done else 1.0))
+                draw_circle(p + Vector2(lw * 0.32, -lh + 40), 30, Color(accent, 0.95))
+                draw_arc(p + Vector2(lw * 0.32, -lh + 40), 30, 0, TAU, 36, GOLD, 4)
+                label("★" if not done else "✓", p + Vector2(lw * 0.32 - 30, -lh + 56), 36, Color.WHITE, HORIZONTAL_ALIGNMENT_CENTER, 60, 4)
+                nameplate(p + Vector2(0, -lh - 26), c["lm"][j]["n"], 25)
             "boss":
                 var bp = BOSS_POS - cam
                 if bp.x > -320 and bp.x < 1040 and bp.y > -420 and bp.y < 1600:
@@ -659,6 +675,8 @@ func draw_map():
     add_btn(Rect2(452, 1078, 128, 92), "interact", "互動", 36, Color(0.85, 0.42, 0.16, 0.96), Color.WHITE)
     add_btn(Rect2(592, 1078, 112, 92), "town", "城鎮", 36)
     add_btn(Rect2(452, 1182, 252, 76), "wild", "野外戰鬥", 32)
+    add_btn(Rect2(16, 140, 132, 52), "toggle_music", "♪ " + ("開" if music_on else "關"), 26)
+    add_btn(Rect2(156, 140, 132, 52), "toggle_sfx", "音效" + ("開" if sfx_on else "關"), 26)
 
 func draw_transition():
     var p = clamp(trans_t / 1.15, 0.0, 1.0)
@@ -1633,6 +1651,7 @@ func hit_enemy(idx: int, dmg: int, crit: bool, who: String):
 func ally_attack(powv: float, elem: String, who: String, all := false, magic := false):
     if cur_ally < 0 or alive_enemies().is_empty() or trans_t >= 0:
         return
+    sfx("attack")
     var m = party()[cur_ally]
     var s = member_stats(m)
     var atk = float(s["mag"] if magic else s["atk"])
@@ -2154,6 +2173,7 @@ func _unhandled_input(ev):
         return
     if not pressed:
         return
+    unlock_audio()
     if trans_t >= 0:
         return
     # 對話優先
@@ -2202,6 +2222,20 @@ func update_joy(pos: Vector2):
     joy = v / 70.0
 
 func on_button(id: String):
+    if id == "toggle_music":
+        music_on = not music_on
+        if music_on:
+            var keep = music_name
+            music_name = ""
+            play_music(keep if keep != "" else "bgm_title")
+        else:
+            $Music.stop()
+        return
+    if id == "toggle_sfx":
+        sfx_on = not sfx_on
+        if sfx_on:
+            sfx("coin")
+        return
     sfx("click")
     if id == "new":
         state = "create"
@@ -2489,6 +2523,9 @@ func qc():
     G = {}
     var ok = load_game()
     print("QC save/load ok=", ok, " gold match=", G.get("gold") == gold_before, " stage=", G.get("stage"), " name=", G.get("name"))
+    print("QC audio music=", music_name, " playing=", $Music.playing, " vol_db=", $Music.volume_db, " stream_len=", $Music.stream.get_length() if $Music.stream else -1)
+    unlock_audio()
+    print("QC audio unlocked=", audio_unlocked, " playing=", $Music.playing)
     print("QC DONE")
     get_tree().quit()
 
