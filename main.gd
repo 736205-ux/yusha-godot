@@ -1,248 +1,1701 @@
 extends Node2D
-# 勇者傳說 Godot 版垂直切片：台南・安平（水彩美術大修）
+# 勇者傳說～羈絆之光～ Godot 完整版：原版17站玩法搬入水彩畫風
+# 資料 data.json 由原版 index.html 程式抽出（站點/NPC/題庫/怪物/魔王/裝備不刪減）
 var font: Font
-var state := "title"
-var hero_pos := Vector2(360, 900)
-var hero_hp := 60; var hero_max := 60
-var mon_hp := 45; var mon_max := 45
-var joy := Vector2.ZERO; var joy_active := false
-var dialog := ""
-var quiz_open := false; var quiz_idx := 0
-var floats: Array = []
-var slash_t := 0.0; var shake := 0.0; var mon_flash := 0.0; var hero_flash := 0.0
-var busy := false; var log_text := "野生洋蔥怪出現了！"
+var D := {}
 var tex := {}
+var state := "title"  # title/create/map/battle/ending
+var overlay := ""     # town/shop/gear/travel/party/help
 var t := 0.0
-var quizzes = [
-	{"q":"台南安平古堡最早是誰蓋的？","a":["荷蘭人","西班牙人","日本人"],"ok":0},
-	{"q":"笑話：為什麼洋蔥怪哭了？","a":["被自己辣到","沒錢買罐罐","散步遲到"],"ok":0},
-	{"q":"接到陌生電話要你匯款，先打幾號查證？","a":["165","119","1100"],"ok":0},
-	{"q":"台南名產擔仔麵源自哪裡？","a":["台南","台北","高雄"],"ok":0},
-]
-var npcs = [
-	{"pos":Vector2(175,735),"name":"阿婆","spr":"grandma","line":"阿婆：少年仔，運河邊有洋蔥怪，\n答對笑話考題打牠特別痛喔！"},
-	{"pos":Vector2(505,760),"name":"廟公","spr":"elder","line":"廟公：安平古堡在北邊。\n陌生電話談錢先打165查證！"},
-]
-var obstacles = [Rect2(120,90,480,260), Rect2(430,480,290,240), Rect2(0,1085,720,195), Rect2(0,760,110,180), Rect2(600,820,120,180)]
-const GOLD := Color(0.85,0.65,0.25)
-const CREAM := Color(0.99,0.96,0.88)
-const INK := Color(0.16,0.13,0.10)
+var btns: Array = []
+var dialog_pages: Array = []
+var dialog_choices: Array = []
+var dialog_cb := ""
+var dialog_ctx := {}
+var floats: Array = []
+var shake := 0.0
+var slash_t := 0.0
+var slash_pos := Vector2.ZERO
+var busy := false
+var log_text := ""
+var music_name := ""
+# 主角建立
+var create_name_idx := 0
+var create_gender := "m"
+var create_cls := "hero"
+var NAME_POOL := ["勇者", "阿光", "小葵", "阿哲", "小晴", "阿翔", "芽芽的主人", "環島勇者"]
+# 存檔狀態 G
+var G := {}
+var hero_pos := Vector2(360, 880)
+var joy := Vector2.ZERO
+var joy_active := false
+var step_acc := 0.0
+var enc_cool := 0.0
+# 戰鬥
+var enemies: Array = []
+var battle_boss := false
+var battle_stage := 0
+var ally_queue: Array = []
+var cur_ally := -1
+var battle_menu := "main"  # main/skill/item/quiz
+var target_idx := 0
+var quiz_cur := {}
+var quiz_streak := 0
+var quiz_used_battle := false
+var used_bags := {}
+const GOLD := Color(0.85, 0.65, 0.25)
+const CREAM := Color(0.99, 0.96, 0.88)
+const INK := Color(0.16, 0.13, 0.10)
+const NAVY := Color(0.07, 0.11, 0.24, 0.96)
+const NPC_NAMES := {
+ "influ": ["網紅 陳按讚", "網紅 林打卡", "網紅 黃訂閱", "網紅 吳開箱", "網紅 張業配"],
+ "mayor": ["胡承諾", "吳施工", "秦補助", "范剪綵", "陶便當"],
+ "pres": ["總統 齊團結"],
+ "star": ["天團主唱 歐買尬", "天后 金嗓子", "偶像 帥一波", "台語歌王 江山美", "搖滾歌手 吵翻天"],
+ "guru": ["投顧老師 梭哈哥"],
+ "joke": ["冷笑話大叔 吳聊", "冷笑話大叔 冰哏哥", "冷笑話大叔 謝爛梗"],
+ "gossip": ["八卦阿姨 莊大嘴", "八卦阿姨 傳不停", "八卦阿姨 包打聽"],
+ "granny": ["阿嬤 林好呷", "阿嬤 陳飽飽", "阿嬤 黃加菜"],
+ "taxi": ["運將 邱政論", "運將 林談政", "運將 王跳錶"],
+ "scam": ["檢察官？ 錢騙騙"], "lotto": ["中獎通知 吳中生"], "thief": ["熱心路人 鄭偷偷"],
+ "fortune": ["算命仙 吳半仙"], "ring": ["套圈圈老闆 黃包贏"], "invest": ["飆股老師 林保證"],
+ "teacher": ["地理老師 林知識"],
+}
+const NPC_POS := [Vector2(140, 560), Vector2(580, 560), Vector2(140, 760), Vector2(580, 760), Vector2(250, 660), Vector2(470, 660), Vector2(360, 540), Vector2(360, 800)]
+const LM_POS := [Vector2(150, 330), Vector2(570, 330), Vector2(150, 960), Vector2(570, 960)]
+
 func _ready():
-	font = load("res://font.ttf")
-	for n in ["bg_title","bg_map","bg_battle"]:
-		tex[n] = load("res://assets/%s.jpg" % n)
-	for n in ["hero","yaya","monster","grandma","elder"]:
-		var f = {"hero":"hero2","yaya":"yaya2","monster":"monster2","grandma":"npc_grandma","elder":"npc_elder"}[n]
-		tex[n] = load("res://assets/%s.png" % f)
-	$Music.stream = load("res://audio/town.wav"); $Music.play()
-	set_process(true)
-	if "--qc" in OS.get_cmdline_user_args(): qc()
-func sfx(n):
-	$Sfx.stream = load("res://audio/%s.wav" % n); $Sfx.play()
-func label(txt,pos,size,col=Color.WHITE,align=HORIZONTAL_ALIGNMENT_LEFT,w=680,outline=0):
-	if outline>0:
-		draw_string_outline(font,pos,txt,align,w,size,outline,Color(0.1,0.08,0.05,0.85))
-	draw_string(font,pos,txt,align,w,size,col)
-func panel(r:Rect2,fill:Color,border=GOLD,radius=18):
-	var sb := StyleBoxFlat.new()
-	sb.bg_color = fill; sb.border_color = border
-	sb.set_border_width_all(3); sb.set_corner_radius_all(radius)
-	sb.shadow_color = Color(0,0,0,0.35); sb.shadow_size = 8; sb.shadow_offset = Vector2(0,4)
-	draw_style_box(sb,r)
-func sprite(name:String,feet:Vector2,height:float,mod=Color.WHITE):
-	var tx: Texture2D = tex[name]
-	var w = height * tx.get_width() / tx.get_height()
-	# 接地陰影
-	draw_ellipse(feet+Vector2(0,-4),Vector2(w*0.36,10),Color(0,0,0,0.28))
-	draw_texture_rect(tx,Rect2(feet.x-w/2,feet.y-height,w,height),false,mod)
-func draw_ellipse(c:Vector2,r:Vector2,col:Color):
-	var pts := PackedVector2Array()
-	for i in range(28):
-		var a = TAU*i/28.0
-		pts.append(c+Vector2(cos(a)*r.x,sin(a)*r.y))
-	draw_colored_polygon(pts,col)
+    randomize()
+    font = load("res://font.ttf")
+    var f = FileAccess.open("res://data.json", FileAccess.READ)
+    D = JSON.parse_string(f.get_as_text())
+    for n in ["bg_title", "bg_map", "bg_battle"]:
+        tex[n] = load("res://assets/%s.jpg" % n)
+    for th in ["beach", "city", "farm", "lake", "mount", "forest", "old", "coast"]:
+        tex["map_" + th] = load("res://assets/map_%s.jpg" % th)
+    for th in ["beach", "city", "farm", "lake", "mount", "forest", "old", "dark"]:
+        tex["battle_" + th] = load("res://assets/battle_%s.jpg" % th)
+    tex["hero"] = load("res://assets/hero2.png")
+    tex["yaya"] = load("res://assets/yaya2.png")
+    tex["monster"] = load("res://assets/monster2.png")
+    tex["grandma"] = load("res://assets/npc_grandma.png")
+    tex["elder"] = load("res://assets/npc_elder.png")
+    play_music("bgm_title")
+    if "--qc" in OS.get_cmdline_user_args():
+        qc()
+
+func play_music(n: String):
+    if music_name == n:
+        return
+    music_name = n
+    var s = load("res://audio/%s.wav" % n)
+    if s is AudioStreamWAV:
+        s.loop_mode = AudioStreamWAV.LOOP_FORWARD
+        s.loop_begin = 0
+        s.loop_end = int(s.get_length() * s.mix_rate)
+    $Music.stream = s
+    $Music.volume_db = -8
+    $Music.play()
+
+func sfx(n: String):
+    $Sfx.stream = load("res://audio/%s.wav" % n)
+    $Sfx.play()
+
+# ---------- 資料存取 ----------
+func city(i: int) -> Dictionary:
+    return D["TW"][i]
+func stage() -> int:
+    return int(G.get("stage", 0))
+func party() -> Array:
+    return G.get("party", [])
+func member_stats(m: Dictionary) -> Dictionary:
+    var c = D["CLS"][m["cls"]]
+    var lv = int(m["lv"])
+    var s := {}
+    for k in ["hp", "mp", "atk", "def", "mag", "spd"]:
+        s[k] = float(c["base"][k]) + float(c["g"][k]) * (lv - 1)
+    var gear = m.get("gear", {})
+    for slot in gear:
+        var g = D["GEAR"].get(gear[slot], {})
+        var st = g.get("st", {})
+        for k in st:
+            s[k] = s.get(k, 0.0) + float(st[k])
+    s["maxhp"] = int(round(s["hp"]))
+    s["maxmp"] = int(round(s["mp"]))
+    for k in ["atk", "def", "mag", "spd"]:
+        s[k] = int(round(s[k]))
+    return s
+func exp_next(lv: int) -> int:
+    return int(20 + lv * lv * 8)
+func elem_mult(a: String, d: String) -> float:
+    if a == "" or d == "":
+        return 1.0
+    var beats = D["BEATS"]
+    if beats.get(a, "") == d:
+        return 1.5
+    if beats.get(d, "") == a and a != "light" and a != "dark":
+        return 0.7
+    if a == d:
+        return 0.8
+    return 1.0
+
+func new_member(id: String, name: String, cls: String, elem: String, lv: int) -> Dictionary:
+    var m = {"id": id, "name": name, "cls": cls, "elem": elem, "lv": lv, "exp": 0, "gear": {}}
+    var start_w = {"hero": "w1", "knight": "w1", "mage": "w1m", "priest": "w1m", "thief": "wd1", "hunter": "wb1"}
+    m["gear"]["weapon"] = start_w.get(cls, "w1")
+    var s = member_stats(m)
+    m["hp"] = s["maxhp"]
+    m["mp"] = s["maxmp"]
+    return m
+
+func new_game():
+    var cls_elem = {"hero": "light", "knight": "earth", "mage": "fire", "priest": "water", "thief": "dark", "hunter": "wind"}
+    G = {
+        "name": NAME_POOL[create_name_idx], "gender": create_gender, "cls": create_cls,
+        "stage": 0, "unlocked": 0, "gold": 120, "bond": 10,
+        "party": [new_member("hero", NAME_POOL[create_name_idx], create_cls, cls_elem[create_cls], 1)],
+        "items": {"herb": 3, "ether": 1}, "gear_bag": [], "mats": {},
+        "boss_clear": {}, "lm_done": {}, "npc_done": {}, "quiz_done": {},
+        "recruited": {}, "cleared": false,
+    }
+    hero_pos = Vector2(360, 880)
+    state = "map"
+    overlay = ""
+    play_music("bgm_town")
+    save_game(true)
+    var c = city(0)
+    show_dialog([
+        "勇者傳說～羈絆之光～\n魔王撒旦諾斯的黑霧籠罩台灣，芽芽陪你從屏東出發，環島17站打倒各站頭目，收集材料解開魔王城封印！",
+        "【%s・%s】\n%s" % [c["n"], c["town"], c["td"]],
+        "操作：左下搖桿移動，靠近地標/NPC/頭目按「互動」。走動會遇野怪；收集每站3種材料才能挑戰頭目。右上「城鎮」可休息、買裝備、招募夥伴、存檔、環島移動。",
+    ])
+
+func save_game(silent := false):
+    var f = FileAccess.open("user://yusha_save.json", FileAccess.WRITE)
+    if f:
+        f.store_string(JSON.stringify(G))
+        if not silent:
+            show_dialog(["冒險紀錄已保存。芽芽：主人記得常存檔汪！"])
+    elif not silent:
+        show_dialog(["這個環境無法存檔。"])
+
+func load_game() -> bool:
+    if not FileAccess.file_exists("user://yusha_save.json"):
+        return false
+    var f = FileAccess.open("user://yusha_save.json", FileAccess.READ)
+    var data = JSON.parse_string(f.get_as_text())
+    if typeof(data) != TYPE_DICTIONARY or not data.has("party"):
+        return false
+    G = data
+    state = "map"
+    overlay = ""
+    play_music("bgm_town")
+    return true
+
+func has_save() -> bool:
+    return FileAccess.file_exists("user://yusha_save.json")
+
+# ---------- 對話 ----------
+func show_dialog(pages: Array, choices: Array = [], cb := "", ctx := {}):
+    dialog_pages = pages.duplicate()
+    dialog_choices = choices
+    dialog_cb = cb
+    dialog_ctx = ctx
+    queue_redraw()
+
+func dialog_next():
+    if dialog_pages.size() > 1:
+        dialog_pages.pop_front()
+        sfx("click")
+    elif dialog_choices.size() > 0:
+        pass  # 等選項
+    else:
+        dialog_pages = []
+        dialog_cb = ""
+
+# ---------- 繪圖工具 ----------
+func label(txt: String, pos: Vector2, size: int, col := Color.WHITE, align := HORIZONTAL_ALIGNMENT_LEFT, w := 680.0, outline := 0):
+    if outline > 0:
+        draw_string_outline(font, pos, txt, align, w, size, outline, Color(0.1, 0.08, 0.05, 0.85))
+    draw_string(font, pos, txt, align, w, size, col)
+
+func wrap_label(txt: String, pos: Vector2, size: int, col: Color, w: float, max_lines := -1):
+    draw_multiline_string(font, pos, txt, HORIZONTAL_ALIGNMENT_LEFT, w, size, max_lines, col)
+
+func panel(r: Rect2, fill: Color, border := GOLD, radius := 18):
+    var sb := StyleBoxFlat.new()
+    sb.bg_color = fill
+    sb.border_color = border
+    sb.set_border_width_all(3)
+    sb.set_corner_radius_all(radius)
+    sb.shadow_color = Color(0, 0, 0, 0.35)
+    sb.shadow_size = 8
+    sb.shadow_offset = Vector2(0, 4)
+    draw_style_box(sb, r)
+
+func add_btn(r: Rect2, id: String, txt: String, size := 34, fill := CREAM, col := INK):
+    panel(r, fill, GOLD, 22)
+    label(txt, r.position + Vector2(6, r.size.y / 2 + size * 0.36), size, col, HORIZONTAL_ALIGNMENT_CENTER, r.size.x - 12)
+    btns.append({"r": r, "id": id})
+
+func draw_ellipse(c: Vector2, r: Vector2, col: Color):
+    var pts := PackedVector2Array()
+    for i in range(28):
+        var a = TAU * i / 28.0
+        pts.append(c + Vector2(cos(a) * r.x, sin(a) * r.y))
+    draw_colored_polygon(pts, col)
+
+func sprite(name: String, feet: Vector2, height: float, mod := Color.WHITE):
+    var tx: Texture2D = tex[name]
+    var w = height * tx.get_width() / tx.get_height()
+    draw_ellipse(feet + Vector2(0, -4), Vector2(w * 0.36, 10), Color(0, 0, 0, 0.28))
+    draw_texture_rect(tx, Rect2(feet.x - w / 2, feet.y - height, w, height), false, mod)
+
+func nameplate(c: Vector2, txt: String, size := 26):
+    var w = font.get_string_size(txt, HORIZONTAL_ALIGNMENT_LEFT, -1, size).x + 36.0
+    panel(Rect2(c.x - w / 2, c.y - 23, w, 42), Color(0.07, 0.11, 0.24, 0.8), Color(GOLD, 0.85), 21)
+    label(txt, Vector2(c.x - w / 2, c.y + 8), size, CREAM, HORIZONTAL_ALIGNMENT_CENTER, w)
+
+func hpbar(pos: Vector2, hp: int, mx: int, col: Color, w := 220.0):
+    panel(Rect2(pos - Vector2(4, 4), Vector2(w + 8, 28)), Color(0.05, 0.08, 0.16, 0.85), Color(1, 1, 1, 0.5), 14)
+    var sb := StyleBoxFlat.new()
+    sb.bg_color = col
+    sb.set_corner_radius_all(10)
+    draw_style_box(sb, Rect2(pos, Vector2(w * clamp(float(hp) / max(mx, 1), 0, 1), 20)))
+
+func add_float(txt: String, pos: Vector2, col: Color):
+    floats.append({"text": txt, "pos": pos, "color": col, "t": 0.0})
+
+# ---------- 主迴圈 ----------
 func _process(d):
-	t += d
-	if state=="map" and dialog=="":
-		var v = joy
-		if Input.is_key_pressed(KEY_LEFT) or Input.is_key_pressed(KEY_A): v.x-=1
-		if Input.is_key_pressed(KEY_RIGHT) or Input.is_key_pressed(KEY_D): v.x+=1
-		if Input.is_key_pressed(KEY_UP) or Input.is_key_pressed(KEY_W): v.y-=1
-		if Input.is_key_pressed(KEY_DOWN) or Input.is_key_pressed(KEY_S): v.y+=1
-		if v.length()>0.1:
-			var np = hero_pos + v.normalized()*280*d
-			np.x=clamp(np.x,45,675); np.y=clamp(np.y,390,1060)
-			var blocked=false
-			for o in obstacles: if o.has_point(np): blocked=true
-			if not blocked: hero_pos=np
-	slash_t=max(0,slash_t-d); shake=max(0,shake-d); mon_flash=max(0,mon_flash-d); hero_flash=max(0,hero_flash-d)
-	for f in floats: f.t+=d; f.pos.y-=60*d
-	floats=floats.filter(func(f): return f.t<1.1)
-	queue_redraw()
+    t += d
+    enc_cool = max(0, enc_cool - d)
+    if state == "map" and dialog_pages.is_empty() and overlay == "":
+        var v = joy
+        if Input.is_key_pressed(KEY_LEFT) or Input.is_key_pressed(KEY_A): v.x -= 1
+        if Input.is_key_pressed(KEY_RIGHT) or Input.is_key_pressed(KEY_D): v.x += 1
+        if Input.is_key_pressed(KEY_UP) or Input.is_key_pressed(KEY_W): v.y -= 1
+        if Input.is_key_pressed(KEY_DOWN) or Input.is_key_pressed(KEY_S): v.y += 1
+        if v.length() > 0.1:
+            var np = hero_pos + v.normalized() * 300 * d
+            np.x = clamp(np.x, 45, 675)
+            np.y = clamp(np.y, 240, 1040)
+            step_acc += np.distance_to(hero_pos)
+            hero_pos = np
+            if step_acc > 300 and enc_cool <= 0:
+                step_acc = 0
+                if randf() < 0.42:
+                    start_battle(false)
+    slash_t = max(0, slash_t - d)
+    shake = max(0, shake - d)
+    for f in floats:
+        f.t += d
+        f.pos.y -= 62 * d
+    floats = floats.filter(func(f): return f.t < 1.15)
+    queue_redraw()
+
 func _draw():
-	if state=="title": draw_title()
-	elif state=="map": draw_map()
-	else: draw_battle()
+    btns = []
+    match state:
+        "title": draw_title()
+        "create": draw_create()
+        "map": draw_map()
+        "battle": draw_battle()
+        "ending": draw_ending()
+    if overlay != "":
+        draw_overlay()
+    if not dialog_pages.is_empty():
+        draw_dialog()
+    for f in floats:
+        label(f.text, f.pos, 50, f.color, HORIZONTAL_ALIGNMENT_LEFT, 460, 8)
+
 func draw_title():
-	draw_texture_rect(tex.bg_title,Rect2(0,0,720,1280),false)
-	# 下方漸層壓暗襯托標題（原版構圖：標題在下三分之一）
-	for i in range(24):
-		var a = 0.62 * float(i)/23.0
-		draw_rect(Rect2(0,760+i*22,720,22),Color(0.05,0.08,0.16,a))
-	label("勇者傳說",Vector2(0,950),104,Color(1,0.92,0.72),HORIZONTAL_ALIGNMENT_CENTER,720,10)
-	label("～ 羈絆之光 ～",Vector2(0,1015),42,CREAM,HORIZONTAL_ALIGNMENT_CENTER,720,6)
-	panel(Rect2(150,1060,420,92),CREAM,GOLD,46)
-	label("▶  開始冒險",Vector2(150,1122),44,INK,HORIZONTAL_ALIGNMENT_CENTER,420)
-	label("台南篇・安平  音樂請開聲音",Vector2(0,1215),27,Color(1,1,1,0.9),HORIZONTAL_ALIGNMENT_CENTER,720,4)
+    draw_texture_rect(tex.bg_title, Rect2(0, 0, 720, 1280), false)
+    for i in range(24):
+        draw_rect(Rect2(0, 720 + i * 24, 720, 24), Color(0.05, 0.08, 0.16, 0.66 * float(i) / 23.0))
+    label("勇者傳說", Vector2(0, 905), 104, Color(1, 0.92, 0.72), HORIZONTAL_ALIGNMENT_CENTER, 720, 10)
+    label("～ 羈絆之光 ～", Vector2(0, 968), 42, CREAM, HORIZONTAL_ALIGNMENT_CENTER, 720, 6)
+    label("台灣環島17站・完整版", Vector2(0, 1018), 30, Color(1, 0.9, 0.55), HORIZONTAL_ALIGNMENT_CENTER, 720, 5)
+    if has_save():
+        add_btn(Rect2(150, 1046, 420, 84), "continue", "▶  繼續冒險", 42)
+        add_btn(Rect2(150, 1146, 420, 84), "new", "新的冒險", 42)
+    else:
+        add_btn(Rect2(150, 1066, 420, 92), "new", "▶  開始冒險", 44)
+        label("音樂請開聲音", Vector2(0, 1218), 27, Color(1, 1, 1, 0.9), HORIZONTAL_ALIGNMENT_CENTER, 720, 4)
+
+func draw_create():
+    draw_texture_rect(tex.bg_title, Rect2(0, 0, 720, 1280), false)
+    draw_rect(Rect2(0, 0, 720, 1280), Color(0.04, 0.07, 0.16, 0.55))
+    panel(Rect2(36, 70, 648, 1130), Color(0.07, 0.11, 0.24, 0.94), GOLD, 28)
+    label("創建勇者", Vector2(36, 150), 54, Color(1, 0.9, 0.55), HORIZONTAL_ALIGNMENT_CENTER, 648, 5)
+    sprite("hero", Vector2(290, 430), 230)
+    sprite("yaya", Vector2(450, 430), 150)
+    label("芽芽會全程陪你環島！", Vector2(36, 478), 28, CREAM, HORIZONTAL_ALIGNMENT_CENTER, 648)
+    add_btn(Rect2(90, 505, 540, 76), "cname", "名字：%s  ⟳" % NAME_POOL[create_name_idx], 36)
+    add_btn(Rect2(90, 596, 262, 76), "cgender_m", ("● " if create_gender == "m" else "") + "男生", 36, Color(1, 0.9, 0.6) if create_gender == "m" else CREAM)
+    add_btn(Rect2(368, 596, 262, 76), "cgender_f", ("● " if create_gender == "f" else "") + "女生", 36, Color(1, 0.9, 0.6) if create_gender == "f" else CREAM)
+    label("選擇職業", Vector2(90, 730), 34, Color(1, 0.9, 0.55))
+    var keys = ["hero", "knight", "mage", "priest", "thief", "hunter"]
+    for i in range(6):
+        var k = keys[i]
+        var r = Rect2(90 + (i % 2) * 278, 748 + (i / 2) * 92, 262, 80)
+        add_btn(r, "ccls_" + k, ("● " if create_cls == k else "") + D["CLS"][k]["n"], 36, Color(1, 0.9, 0.6) if create_cls == k else CREAM)
+    wrap_label(D["CLS"][create_cls]["d"], Vector2(90, 1052), 29, CREAM, 540)
+    add_btn(Rect2(150, 1096, 420, 84), "cstart", "出發環島！", 42)
+
+func npcs_for(i: int) -> Array:
+    var bad = ["scam", "thief", "lotto", "fortune", "ring", "invest"]
+    var kinds = ["influ", "mayor", "star", ["joke", "gossip", "granny", "taxi"][i % 4], ["joke", "gossip", "granny", "taxi"][(i + 2) % 4], "teacher", bad[i % 6]]
+    if i % 3 == 1:
+        kinds.append(bad[(i + 3) % 6])
+    if i in [1, 7, 12]:
+        kinds.append("guru")
+    if i == 12:
+        kinds.append("pres")
+    var out = []
+    for j in range(kinds.size()):
+        var k = kinds[j]
+        var names = NPC_NAMES[k]
+        var nm = names[(i + j) % names.size()]
+        if k == "mayor":
+            var cname = city(i)["n"].replace("縣市", "市")
+            nm = cname + nm
+        out.append({"kind": k, "name": nm, "pos": NPC_POS[j % NPC_POS.size()]})
+    return out
+
+func mats_have(i: int) -> int:
+    var n = 0
+    for m in D["MATS"][i]:
+        if int(G.get("mats", {}).get(m[0], 0)) > 0:
+            n += 1
+    return n
+
 func draw_map():
-	draw_texture_rect(tex.bg_map,Rect2(0,0,720,1280),false)
-	# 頂欄
-	panel(Rect2(18,18,684,84),Color(0.07,0.12,0.24,0.88),GOLD,20)
-	label("台南・安平",Vector2(42,76),42,Color(1,0.9,0.55))
-	label("HP %d/%d   芽芽同行中" % [hero_hp,hero_max],Vector2(380,74),30,CREAM)
-	# 地標名牌
-	nameplate(Vector2(360,392),"安平古堡")
-	nameplate(Vector2(565,745),"天后宮")
-	# 洋蔥怪出沒（運河邊）
-	var bob = sin(t*3.0)*5.0
-	sprite("monster",Vector2(612,1035+bob),105)
-	nameplate(Vector2(612,955+bob),"洋蔥怪！")
-	for n in npcs:
-		sprite(n.spr,n.pos,118)
-		nameplate(n.pos+Vector2(0,-132),n.name)
-	sprite("yaya",hero_pos+Vector2(62,14),86)
-	sprite("hero",hero_pos,132,Color(1,0.45,0.45) if hero_flash>0 else Color.WHITE)
-	# 搖桿與對話鈕
-	draw_circle(Vector2(118,1145),74,Color(0.05,0.1,0.2,0.45))
-	draw_arc(Vector2(118,1145),74,0,TAU,48,Color(1,1,1,0.55),3)
-	draw_circle(Vector2(118,1145)+joy*38,34,Color(1,1,1,0.85))
-	draw_circle(Vector2(602,1145),64,Color(0.85,0.42,0.16,0.94))
-	draw_arc(Vector2(602,1145),64,0,TAU,48,GOLD,4)
-	label("對話",Vector2(547,1160),36,Color.WHITE,HORIZONTAL_ALIGNMENT_CENTER,110,4)
-	if dialog!="":
-		panel(Rect2(28,872,664,168),Color(0.07,0.11,0.24,0.96),GOLD,22)
-		draw_multiline_string(font,Vector2(56,932),dialog,HORIZONTAL_ALIGNMENT_LEFT,610,33,-1,CREAM)
-		label("點一下繼續 ▸",Vector2(490,1018),26,Color(1,0.9,0.5))
-func nameplate(c:Vector2,txt:String):
-	var w = 30 + txt.length()*30
-	panel(Rect2(c.x-w/2,c.y-24,w,44),Color(0.07,0.11,0.24,0.78),Color(GOLD,0.8),22)
-	label(txt,Vector2(c.x-w/2,c.y+8),27,CREAM,HORIZONTAL_ALIGNMENT_CENTER,w)
-func hpbar(pos:Vector2,hp:int,mx:int,col:Color,w=250.0):
-	panel(Rect2(pos-Vector2(4,4),Vector2(w+8,30)),Color(0.05,0.08,0.16,0.85),Color(1,1,1,0.5),15)
-	var sb := StyleBoxFlat.new(); sb.bg_color=col; sb.set_corner_radius_all(11)
-	draw_style_box(sb,Rect2(pos,Vector2(w*max(hp,0)/mx,22)))
+    var i = stage()
+    var c = city(i)
+    var th = c["th"]
+    var bg = tex.get("map_" + th, tex.bg_map)
+    draw_texture_rect(bg, Rect2(0, 0, 720, 1280), false)
+    var art = D["CITY_ART"][i]
+    var accent = Color.html(art["accent"])
+    draw_rect(Rect2(0, 0, 720, 1280), Color(accent, 0.07))
+    # 頂欄
+    panel(Rect2(16, 16, 688, 108), Color(0.07, 0.12, 0.24, 0.9), GOLD, 20)
+    label("%s・%s" % [c["n"], c["town"]], Vector2(38, 66), 40, Color(1, 0.9, 0.55))
+    var hero = party()[0]
+    var hs = member_stats(hero)
+    label("Lv%d  HP %d/%d  MP %d/%d" % [int(hero["lv"]), int(hero["hp"]), hs["maxhp"], int(hero["mp"]), hs["maxmp"]], Vector2(38, 108), 27, CREAM)
+    label("%d G" % int(G["gold"]), Vector2(500, 66), 32, Color(1, 0.9, 0.55), HORIZONTAL_ALIGNMENT_RIGHT, 180)
+    label("材料 %d/3" % mats_have(i), Vector2(500, 108), 27, CREAM, HORIZONTAL_ALIGNMENT_RIGHT, 180)
+    label(art["land"], Vector2(0, 158), 27, Color.WHITE, HORIZONTAL_ALIGNMENT_CENTER, 720, 5)
+    # 地標
+    for j in range(c["lm"].size()):
+        var lm = c["lm"][j]
+        var p = LM_POS[j]
+        var done = G.get("lm_done", {}).has("%d_%d" % [i, j])
+        draw_circle(p, 34, Color(accent, 0.35 if done else 0.75))
+        draw_arc(p, 34, 0, TAU, 40, GOLD, 3)
+        label("★" if not done else "✓", p + Vector2(-40, 13), 36, Color.WHITE, HORIZONTAL_ALIGNMENT_CENTER, 80, 4)
+        nameplate(p + Vector2(0, -52), lm["n"], 24)
+    # 頭目
+    var boss_name = "魔王 撒旦諾斯" if i == 16 else c["boss"][0]
+    var cleared = G.get("boss_clear", {}).has(str(i))
+    var bp = Vector2(360, 300)
+    draw_monster(boss_name, c["boss"][1] if c["boss"] else "demon", c["boss"][2] if c["boss"] and c["boss"][2] is Array else ["#3a2a6a", "#1a0b2e"], bp + Vector2(0, 60), 120, true)
+    nameplate(bp + Vector2(0, -78), ("✓ " if cleared else "頭目 ") + boss_name, 25)
+    # NPC
+    var npcs = npcs_for(i)
+    for j in range(npcs.size()):
+        var n = npcs[j]
+        var tint = Color.from_hsv(fmod(0.02 + j * 0.07, 1.0), 0.18, 1.0)
+        sprite("grandma" if j % 2 == 0 else "elder", n["pos"], 112, tint)
+        nameplate(n["pos"] + Vector2(0, -126), n["name"], 22)
+    # 夥伴跟隨
+    for j in range(1, party().size()):
+        var off = Vector2(-70 * j, 26 * j)
+        sprite("hero", hero_pos + off, 104, Color.from_hsv(fmod(0.55 + j * 0.16, 1.0), 0.45, 1.0))
+    sprite("yaya", hero_pos + Vector2(66, 16), 88)
+    sprite("hero", hero_pos, 134)
+    nameplate(hero_pos + Vector2(0, -150), "%s Lv%d" % [hero["name"], int(hero["lv"])], 23)
+    # 控制
+    draw_circle(Vector2(118, 1145), 74, Color(0.05, 0.1, 0.2, 0.45))
+    draw_arc(Vector2(118, 1145), 74, 0, TAU, 48, Color(1, 1, 1, 0.55), 3)
+    draw_circle(Vector2(118, 1145) + joy * 38, 34, Color(1, 1, 1, 0.85))
+    add_btn(Rect2(452, 1078, 128, 92), "interact", "互動", 36, Color(0.85, 0.42, 0.16, 0.96), Color.WHITE)
+    add_btn(Rect2(592, 1078, 112, 92), "town", "城鎮", 36)
+    add_btn(Rect2(452, 1182, 252, 76), "wild", "野外戰鬥", 32)
+
+func draw_dialog():
+    panel(Rect2(28, 820, 664, 300), NAVY, GOLD, 24)
+    wrap_label(dialog_pages[0], Vector2(56, 884), 32, CREAM, 608, 6)
+    if dialog_pages.size() > 1:
+        label("點一下繼續 ▸", Vector2(470, 1096), 27, Color(1, 0.9, 0.5))
+    elif dialog_choices.size() > 0:
+        for i in range(dialog_choices.size()):
+            add_btn(Rect2(56, 1032 - (dialog_choices.size() - 1 - i) * 0, 608, 0), "noop", "", 1)  # placeholder removed below
+            btns.pop_back()
+        # 選項列在對話框下方
+        for i in range(dialog_choices.size()):
+            var r = Rect2(56, 1132 + i * 0, 608, 64)
+            # 多選項時往上疊
+            r.position.y = 1132 - (dialog_choices.size() - 1 - i) * 72
+            add_btn(r, "choice_%d" % i, dialog_choices[i], 31)
+    else:
+        label("點一下關閉 ▸", Vector2(470, 1096), 27, Color(1, 0.9, 0.5))
+
+# ---------- 城鎮/商店/裝備/環島 ----------
+func recruit_candidate() -> Dictionary:
+    var i = stage()
+    for id in D["CHARS"]:
+        if id == "hero":
+            continue
+        var ch = D["CHARS"][id]
+        if int(ch.get("town", -1)) == i and not G.get("recruited", {}).has(id):
+            return {"id": id, "ch": ch}
+    return {}
+
+func draw_overlay():
+    draw_rect(Rect2(0, 0, 720, 1280), Color(0.03, 0.05, 0.12, 0.72))
+    panel(Rect2(30, 60, 660, 1160), Color(0.07, 0.11, 0.24, 0.97), GOLD, 28)
+    var titles = {"town": "城鎮", "shop": "商店", "gear": "裝備", "travel": "環島地圖", "party": "夥伴", "help": "玩法說明"}
+    label(titles.get(overlay, ""), Vector2(30, 132), 48, Color(1, 0.9, 0.55), HORIZONTAL_ALIGNMENT_CENTER, 660, 4)
+    label("%d G   羈絆 %d" % [int(G["gold"]), int(G["bond"])], Vector2(30, 176), 29, CREAM, HORIZONTAL_ALIGNMENT_CENTER, 660)
+    add_btn(Rect2(170, 1128, 380, 76), "close_overlay", "關閉", 36)
+    match overlay:
+        "town": draw_town_menu()
+        "shop": draw_shop()
+        "gear": draw_gear()
+        "travel": draw_travel()
+        "party": draw_party()
+        "help": draw_help()
+
+func draw_town_menu():
+    var c = city(stage())
+    wrap_label("%s・%s\n%s" % [c["n"], c["town"], c["td"]], Vector2(66, 232), 30, CREAM, 588, 4)
+    var y = 380
+    var inn_cost = 20 + stage() * 15
+    add_btn(Rect2(90, y, 540, 84), "inn", "旅館休息（%d G・全員回復）" % inn_cost, 34); y += 100
+    add_btn(Rect2(90, y, 540, 84), "open_shop", "商店（道具・裝備）", 34); y += 100
+    add_btn(Rect2(90, y, 540, 84), "open_gear", "裝備管理", 34); y += 100
+    add_btn(Rect2(90, y, 540, 84), "open_party", "夥伴狀態", 34); y += 100
+    var rec = recruit_candidate()
+    if not rec.is_empty():
+        add_btn(Rect2(90, y, 540, 84), "recruit", "招募夥伴：%s（%s）" % [rec["ch"]["name"], D["CLS"][rec["ch"]["cls"]]["n"]], 34, Color(1, 0.9, 0.6))
+        y += 100
+    add_btn(Rect2(90, y, 540, 84), "open_travel", "環島地圖（前往其他站）", 34); y += 100
+    add_btn(Rect2(90, y, 262, 84), "save", "存檔", 34)
+    add_btn(Rect2(368, y, 262, 84), "open_help", "玩法說明", 34)
+
+func shop_items() -> Array:
+    var i = stage()
+    var items = ["herb", "antidote", "ether"]
+    if i >= 1: items.append("phoenix")
+    if i >= 5: items.append("hiherb")
+    if i >= 11: items.append("elixir")
+    return items
+
+func shop_gear() -> Array:
+    var tier = mini(4, 1 + stage() / 4)
+    var out = []
+    for id in D["GEAR"]:
+        var g = D["GEAR"][id]
+        if int(g["tier"]) == tier and int(g["p"]) > 0:
+            out.append(id)
+    out.sort()
+    return out.slice(0, 8)
+
+func gear_txt(st: Dictionary) -> String:
+    var names = {"atk": "攻", "def": "防", "mag": "魔", "spd": "速", "hp": "HP"}
+    var parts = []
+    for k in st:
+        parts.append("%s+%d" % [names.get(k, k), int(st[k])])
+    return " ".join(parts)
+
+func draw_shop():
+    label("道具（點一下購買）", Vector2(66, 228), 32, Color(1, 0.9, 0.55))
+    var y = 248
+    for id in shop_items():
+        var it = D["IT"][id]
+        var have = int(G["items"].get(id, 0))
+        add_btn(Rect2(66, y, 588, 66), "buy_item_" + id, "%s  %dG  持有%d  %s" % [it["n"], int(it["p"]), have, it["d"]], 28)
+        y += 76
+    y += 14
+    label("裝備（買入背包，再到裝備管理穿上）", Vector2(66, y + 30), 32, Color(1, 0.9, 0.55))
+    y += 48
+    for id in shop_gear():
+        var g = D["GEAR"][id]
+        add_btn(Rect2(66, y, 588, 62), "buy_gear_" + id, "%s  %dG  %s" % [g["n"], int(g["p"]), gear_txt(g["st"])], 28)
+        y += 70
+        if y > 1040:
+            break
+
+func draw_gear():
+    label("點裝備＝給隊長穿上（舊裝回背包）", Vector2(66, 228), 29, CREAM)
+    var hero = party()[0]
+    var y = 252
+    label("隊長目前裝備：", Vector2(66, y + 28), 30, Color(1, 0.9, 0.55)); y += 44
+    for slot in ["weapon", "shield", "armor", "helm", "boots", "acc"]:
+        var gid = hero["gear"].get(slot, "")
+        var gname = D["GEAR"][gid]["n"] if gid != "" and D["GEAR"].has(gid) else "（無）"
+        label("%s：%s" % [D["SLOT"][slot]["n"], gname], Vector2(86, y + 28), 29, CREAM)
+        y += 40
+    y += 12
+    label("背包裝備：", Vector2(66, y + 28), 30, Color(1, 0.9, 0.55)); y += 44
+    var bag = G.get("gear_bag", [])
+    if bag.is_empty():
+        label("（空的，去商店買或打頭目拿稀世珍寶）", Vector2(86, y + 28), 28, CREAM)
+    for idx in range(mini(bag.size(), 8)):
+        var gid = bag[idx]
+        var g = D["GEAR"][gid]
+        add_btn(Rect2(66, y, 588, 62), "equip_%d" % idx, "%s  %s" % [g["n"], gear_txt(g["st"])], 28)
+        y += 70
+    add_btn(Rect2(90, 1036, 540, 76), "auto_equip", "全隊自動穿最強裝備", 32)
+
+func draw_party():
+    var y = 220
+    for m in party():
+        var s = member_stats(m)
+        panel(Rect2(56, y, 608, 138), Color(0.12, 0.18, 0.36, 0.95), GOLD, 20)
+        label("%s  %s Lv%d" % [m["name"], D["CLS"][m["cls"]]["n"], int(m["lv"])], Vector2(82, y + 44), 34, Color(1, 0.9, 0.55))
+        label("HP %d/%d  MP %d/%d  攻%d 防%d 魔%d 速%d" % [int(m["hp"]), s["maxhp"], int(m["mp"]), s["maxmp"], s["atk"], s["def"], s["mag"], s["spd"]], Vector2(82, y + 88), 28, CREAM)
+        label("經驗 %d/%d" % [int(m["exp"]), exp_next(int(m["lv"]))], Vector2(82, y + 124), 26, CREAM)
+        y += 152
+    wrap_label("芽芽（胡麻柴・小毛妹）\n戰鬥中會隨機咬怪、擋招、找金幣；羈絆越高幫忙越勤。", Vector2(66, y + 36), 29, CREAM, 588, 3)
+
+func draw_travel():
+    label("打倒頭目解鎖下一站", Vector2(66, 224), 29, CREAM)
+    var y = 244
+    for i in range(17):
+        var c = city(i)
+        var unlocked = i <= int(G["unlocked"])
+        var cleared = G.get("boss_clear", {}).has(str(i))
+        var txt = "%d. %s・%s%s" % [i + 1, c["n"], c["town"], " ✓" if cleared else ("" if unlocked else "（未解鎖）")]
+        var r = Rect2(56 + (i % 2) * 312, y + (i / 2) * 84, 300, 72)
+        add_btn(r, "travel_%d" % i, txt, 25, Color(1, 0.9, 0.6) if i == stage() else (CREAM if unlocked else Color(0.55, 0.55, 0.58)))
+
+func draw_help():
+    var txt = "目標：環島17站（屏東→台東），每站收集3種材料、打倒頭目，最後在台東三仙台挑戰魔王撒旦諾斯。\n\n・移動：左下搖桿；靠近地標/NPC/頭目按「互動」\n・地標：認識在地知識＋獎勵；NPC：聊天、地理老師考題、反詐騙大使（165）、也有詐騙犯要小心！\n・戰鬥：攻擊/技能/道具/笑話考題；答對暴擊，連對5題得珍寶裝備\n・芽芽：隨機咬怪、擋招、找金幣\n・城鎮：旅館休息、商店、裝備、招募夥伴、存檔、環島移動\n・全滅：扣10%金幣回城鎮休息\n\n一聽、二掛、三查證，詐騙查證打165！"
+    wrap_label(txt, Vector2(66, 240), 30, CREAM, 588, 24)
+
+# ---------- 怪物繪製（依原版 art 形狀/配色） ----------
+func col_of(v, fallback: String) -> Color:
+    if v is String and v.begins_with("#"):
+        return Color.html(v)
+    return Color.html(fallback)
+
+func draw_monster(name: String, shape: String, cols, feet: Vector2, height: float, boss := false, flash := false):
+    var c1 = Color(0.85, 0.6, 0.8)
+    var c2 = Color(0.55, 0.35, 0.65)
+    if cols is Array and cols.size() > 0:
+        c1 = col_of(cols[0], "#d8a8e8")
+        if cols.size() > 1:
+            c2 = col_of(cols[1], "#9a5aa8")
+    if flash:
+        c1 = Color(1, 0.45, 0.45)
+    var w = height * 0.92
+    var center = feet + Vector2(0, -height * 0.48)
+    draw_ellipse(feet + Vector2(0, -4), Vector2(w * 0.38, 12), Color(0, 0, 0, 0.3))
+    # 附屬物（依形狀）
+    match shape:
+        "tree", "bigtree":
+            draw_rect(Rect2(center.x - 12, center.y + height * 0.18, 24, height * 0.3), Color(0.45, 0.3, 0.18))
+            for off in [Vector2(-w * 0.3, -height * 0.28), Vector2(w * 0.3, -height * 0.28), Vector2(0, -height * 0.44)]:
+                draw_circle(center + off, w * 0.3, c2)
+        "cloud", "wind":
+            for off in [Vector2(-w * 0.32, -height * 0.1), Vector2(w * 0.32, -height * 0.1), Vector2(0, -height * 0.3)]:
+                draw_circle(center + off, w * 0.3, Color(c1, 0.9))
+        "fish", "flyfish", "shrimp", "duck", "gull":
+            var tail = PackedVector2Array([center + Vector2(w * 0.42, 0), center + Vector2(w * 0.72, -height * 0.26), center + Vector2(w * 0.72, height * 0.26)])
+            draw_colored_polygon(tail, c2)
+            draw_circle(center + Vector2(-w * 0.1, -height * 0.42), w * 0.16, c2)
+        "cup", "jar", "bowl":
+            draw_line(center + Vector2(w * 0.18, -height * 0.42), center + Vector2(w * 0.42, -height * 0.72), Color(0.9, 0.25, 0.35), 13)
+        "train", "plane", "chip", "box", "tower":
+            draw_rect(Rect2(center.x - w * 0.46, center.y - height * 0.52, w * 0.92, height * 0.95), c2)
+        "lantern", "balloon":
+            draw_line(center + Vector2(0, -height * 0.5), center + Vector2(0, -height * 0.78), Color(0.3, 0.2, 0.1), 5)
+            draw_circle(center + Vector2(0, -height * 0.82), 10, Color(1, 0.85, 0.3))
+        "onion", "leek", "fruit", "sugarapple":
+            for dx in [-0.18, 0.0, 0.18]:
+                draw_line(center + Vector2(w * dx, -height * 0.42), center + Vector2(w * dx * 1.8, -height * 0.78), Color(0.25, 0.7, 0.3), 11)
+        "monkey", "sheep", "turtle", "lion", "zombie":
+            draw_circle(center + Vector2(-w * 0.44, -height * 0.3), w * 0.16, c2)
+            draw_circle(center + Vector2(w * 0.44, -height * 0.3), w * 0.16, c2)
+        _:
+            # 小角
+            for sx in [-1, 1]:
+                var horn = PackedVector2Array([center + Vector2(sx * w * 0.28, -height * 0.4), center + Vector2(sx * w * 0.46, -height * 0.72), center + Vector2(sx * w * 0.1, -height * 0.46)])
+                draw_colored_polygon(horn, c2)
+    # 身體
+    draw_ellipse(center, Vector2(w * 0.5, height * 0.5), c1)
+    draw_ellipse(center + Vector2(0, height * 0.16), Vector2(w * 0.34, height * 0.3), Color(1, 1, 1, 0.35))
+    # 手腳
+    draw_circle(center + Vector2(-w * 0.52, height * 0.08), w * 0.13, c1)
+    draw_circle(center + Vector2(w * 0.52, height * 0.08), w * 0.13, c1)
+    draw_ellipse(feet + Vector2(-w * 0.22, -8), Vector2(w * 0.16, 12), c2)
+    draw_ellipse(feet + Vector2(w * 0.22, -8), Vector2(w * 0.16, 12), c2)
+    # 臉：兇眼＋腮紅＋小牙
+    var ey = center.y - height * 0.08
+    for sx in [-1, 1]:
+        var ex = center.x + sx * w * 0.19
+        draw_circle(Vector2(ex, ey), w * 0.105, Color.WHITE)
+        draw_circle(Vector2(ex, ey + 3), w * 0.052, Color(0.12, 0.1, 0.1))
+        draw_line(Vector2(ex - sx * w * 0.11, ey - height * 0.13), Vector2(ex + sx * w * 0.11, ey - height * 0.045), Color(0.2, 0.14, 0.1), 7)
+        draw_ellipse(Vector2(center.x + sx * w * 0.34, center.y + height * 0.08), Vector2(w * 0.11, height * 0.05), Color(1, 0.55, 0.6, 0.55))
+    draw_arc(center + Vector2(0, height * 0.13), w * 0.13, PI * 1.08, PI * 1.92, 24, Color(0.35, 0.16, 0.14), 6)
+    var fang = PackedVector2Array([center + Vector2(-w * 0.07, height * 0.1), center + Vector2(-w * 0.02, height * 0.1), center + Vector2(-w * 0.045, height * 0.19)])
+    draw_colored_polygon(fang, Color.WHITE)
+    if boss:
+        # 王冠
+        var cy = center.y - height * 0.56
+        var crown = PackedVector2Array()
+        for i in range(7):
+            var x = center.x - w * 0.3 + w * 0.6 * i / 6.0
+            crown.append(Vector2(x, cy - (height * 0.16 if i % 2 == 0 else height * 0.05)))
+        crown.append(Vector2(center.x + w * 0.3, cy + height * 0.05))
+        crown.append(Vector2(center.x - w * 0.3, cy + height * 0.05))
+        draw_colored_polygon(crown, Color(1, 0.82, 0.25))
+
+func enemy_art(e: Dictionary) -> Array:
+    var art = e.get("art", {})
+    if art is Dictionary:
+        return [str(art.get("s", "ball")), art.get("c", [])]
+    return ["ball", []]
+
 func draw_battle():
-	var off = Vector2(randf_range(-8,8),randf_range(-8,8)) if shake>0 else Vector2.ZERO
-	draw_texture_rect(tex.bg_battle,Rect2(0,0,720,1280),false)
-	panel(Rect2(18,18,360,72),Color(0.07,0.12,0.24,0.85),GOLD,20)
-	label("台南・安平草原",Vector2(40,66),36,Color(1,0.9,0.55))
-	# 怪物（右上大隻）
-	var mfeet = Vector2(505,760)+off+Vector2(0,sin(t*2.6)*6)
-	sprite("monster",mfeet,330,Color(1,0.4,0.4) if mon_flash>0 else Color.WHITE)
-	nameplate(Vector2(505,392)+off,"洋蔥怪 Lv.3")
-	hpbar(Vector2(385,778)+off,mon_hp,mon_max,Color(0.92,0.32,0.3),240)
-	# 勇者與芽芽（左下）
-	sprite("hero",Vector2(150,905)+off,235,Color(1,0.45,0.45) if hero_flash>0 else Color.WHITE)
-	sprite("yaya",Vector2(285,905),140)
-	hpbar(Vector2(55,922),hero_hp,hero_max,Color(0.35,0.88,0.45),240)
-	if slash_t>0:
-		for i in range(3):
-			draw_line(mfeet+Vector2(-120,-260+i*70),mfeet+Vector2(110,-140+i*70),Color(1,1,0.65,0.95),9)
-			draw_line(mfeet+Vector2(-120,-260+i*70),mfeet+Vector2(110,-140+i*70),Color(1,1,1),3)
-	for f in floats:
-		label(f.text,f.pos,54,f.color,HORIZONTAL_ALIGNMENT_LEFT,400,8)
-	panel(Rect2(20,962,680,78),Color(0.07,0.11,0.24,0.94),GOLD,20)
-	label(log_text,Vector2(44,1013),31,CREAM)
-	var btns=["攻擊","技能","笑話考題","逃跑"]
-	for i in range(4):
-		var r=Rect2(28+(i%2)*348,1058+(i/2)*102,336,88)
-		panel(r,CREAM if not busy else Color(0.75,0.73,0.7),GOLD,24)
-		label(btns[i],r.position+Vector2(0,58),38,INK,HORIZONTAL_ALIGNMENT_CENTER,336)
-	if quiz_open:
-		panel(Rect2(44,300,632,520),Color(0.07,0.11,0.26,0.97),GOLD,26)
-		var q=quizzes[quiz_idx]
-		label("笑話考題",Vector2(76,372),40,Color(1,0.9,0.5))
-		label(q.q,Vector2(76,440),33,CREAM,HORIZONTAL_ALIGNMENT_LEFT,575)
-		for i in range(3):
-			var r=Rect2(80,492+i*102,560,82)
-			panel(r,CREAM,GOLD,22)
-			label("%d. %s"%[i+1,q.a[i]],r.position+Vector2(28,55),34,INK)
-	if state=="win":
-		panel(Rect2(70,420,580,340),Color(0.08,0.22,0.14,0.97),GOLD,28)
-		label("勝利！",Vector2(70,535),68,Color(1,0.92,0.6),HORIZONTAL_ALIGNMENT_CENTER,580,6)
-		draw_multiline_string(font,Vector2(70,615),"獲得 50 金幣＋洋蔥一顆\n芽芽：主人今天及格！",HORIZONTAL_ALIGNMENT_CENTER,580,36,-1,CREAM)
-		label("點一下回地圖",Vector2(70,725),30,Color(1,0.9,0.5),HORIZONTAL_ALIGNMENT_CENTER,580)
-func add_float(txt,pos,col): floats.append({"text":txt,"pos":pos,"color":col,"t":0.0})
-func attack(dmg,crit=false):
-	if busy or state!="battle": return
-	busy=true; slash_t=.35; mon_flash=.35; shake=.25; sfx("hit")
-	mon_hp-=dmg; add_float(("暴擊 " if crit else "")+"-%d"%dmg,Vector2(430,400),Color(1,.85,.2) if crit else Color.WHITE)
-	log_text="勇者攻擊！洋蔥怪受到 %d 傷害"%dmg
-	await get_tree().create_timer(.7).timeout
-	if mon_hp<=0:
-		state="win"; sfx("win"); busy=false; return
-	hero_flash=.35; shake=.3; sfx("hurt"); var d2=randi_range(5,10); hero_hp=max(1,hero_hp-d2)
-	add_float("-%d"%d2,Vector2(110,650),Color(1,.45,.45)); log_text="洋蔥怪反擊！勇者受到 %d 傷害"%d2
-	await get_tree().create_timer(.6).timeout; busy=false
-func _unhandled_input(e):
-	var pressed=false; var pos=Vector2.ZERO
-	if e is InputEventMouseButton and e.pressed: pressed=true; pos=e.position
-	if e is InputEventScreenTouch and e.pressed: pressed=true; pos=e.position
-	if e is InputEventScreenDrag:
-		if joy_active: joy=(e.position-Vector2(118,1145))/60.0; joy=joy.limit_length(1)
-		return
-	if e is InputEventScreenTouch and not e.pressed: joy=Vector2.ZERO; joy_active=false; return
-	if e is InputEventMouseMotion and joy_active:
-		joy=(e.position-Vector2(118,1145))/60.0; joy=joy.limit_length(1); return
-	if e is InputEventMouseButton and not e.pressed: joy=Vector2.ZERO; joy_active=false; return
-	if e is InputEventKey and e.pressed and (e.keycode==KEY_E or e.keycode==KEY_ENTER):
-		if state=="title": state="map"; sfx("click")
-		elif state=="map": interact()
-		return
-	if not pressed: return
-	if state=="title":
-		if Rect2(150,1060,420,92).has_point(pos): state="map"; sfx("click")
-	elif state=="win":
-		state="map"; mon_hp=mon_max; hero_pos=Vector2(360,900)
-	elif state=="map":
-		if dialog!="": dialog=""; return
-		if pos.distance_to(Vector2(602,1145))<84: interact(); return
-		if pos.distance_to(Vector2(612,990))<115: start_battle(); return
-		joy_active=true
-		joy=(pos-Vector2(118,1145))/60.0; joy=joy.limit_length(1)
-	elif state=="battle":
-		if quiz_open:
-			for i in range(3):
-				if Rect2(80,492+i*102,560,82).has_point(pos):
-					quiz_open=false
-					if i==quizzes[quiz_idx].ok: sfx("quiz"); log_text="答對了！芽芽笑到暴擊！"; attack(22,true)
-					else: log_text="答錯了…洋蔥怪笑你。"; attack(4)
-					quiz_idx=(quiz_idx+1)%quizzes.size()
-			return
-		if busy: return
-		for i in range(4):
-			var r=Rect2(28+(i%2)*348,1058+(i/2)*102,336,88)
-			if r.has_point(pos):
-				sfx("click")
-				if i==0: attack(randi_range(10,16))
-				elif i==1: log_text="羈絆之光！"; attack(randi_range(14,20))
-				elif i==2: quiz_open=true
-				else: state="map"; hero_pos=Vector2(360,900)
+    var i = battle_stage
+    var c = city(i)
+    var th = "dark" if (battle_boss and i == 16) else c["th"]
+    if th == "coast":
+        th = "beach"
+    var bg = tex.get("battle_" + th, tex.bg_battle)
+    var off = Vector2(randf_range(-7, 7), randf_range(-7, 7)) if shake > 0 else Vector2.ZERO
+    draw_texture_rect(bg, Rect2(off, Vector2(720, 1280)), false)
+    if battle_boss:
+        draw_rect(Rect2(0, 0, 720, 1280), Color(0.25, 0.03, 0.1, 0.18))
+    panel(Rect2(18, 18, 430, 72), Color(0.07, 0.12, 0.24, 0.85), GOLD, 20)
+    label("%s%s" % [c["n"], "・頭目戰" if battle_boss else ""], Vector2(40, 66), 36, Color(1, 0.9, 0.55))
+    # 敵人
+    var n = enemies.size()
+    for idx in range(n):
+        var e = enemies[idx]
+        if int(e["hp"]) <= 0:
+            continue
+        var ex = 720.0 * (idx + 1) / (n + 1) + 60
+        var eh = 300.0 if e.get("boss", false) else (240.0 if n == 1 else 195.0)
+        var feet = Vector2(ex, 720) + off + Vector2(0, sin(t * 2.6 + idx) * 6)
+        var a = enemy_art(e)
+        draw_monster(e["name"], a[0], a[1], feet, eh, e.get("boss", false), float(e.get("flash", 0)) > 0)
+        nameplate(feet + Vector2(0, -eh - 34), e["name"], 25)
+        hpbar(feet + Vector2(-110, 14), int(e["hp"]), int(e["maxhp"]), Color(0.92, 0.32, 0.3), 220)
+        if idx == target_idx and not busy:
+            label("▼", feet + Vector2(-40, -eh - 78), 40, Color(1, 0.85, 0.25), HORIZONTAL_ALIGNMENT_CENTER, 80, 5)
+        btns.append({"r": Rect2(feet.x - 110, feet.y - eh, 220, eh), "id": "target_%d" % idx})
+    if slash_t > 0:
+        for k in range(3):
+            draw_line(slash_pos + Vector2(-110, -120 + k * 64), slash_pos + Vector2(105, -20 + k * 64), Color(1, 1, 0.65, 0.95), 9)
+            draw_line(slash_pos + Vector2(-110, -120 + k * 64), slash_pos + Vector2(105, -20 + k * 64), Color.WHITE, 3)
+    # 隊伍（左下橫列）
+    var members = party()
+    for idx in range(members.size()):
+        var m = members[idx]
+        var feet = Vector2(92 + idx * 104, 958)
+        var tint = Color.WHITE if idx == 0 else Color.from_hsv(fmod(0.55 + idx * 0.16, 1.0), 0.45, 1.0)
+        if int(m["hp"]) <= 0:
+            tint = Color(0.45, 0.45, 0.5, 0.75)
+        sprite("hero", feet, 168, tint)
+        var s = member_stats(m)
+        nameplate(feet + Vector2(0, -186), "%s Lv%d" % [m["name"], int(m["lv"])], 20)
+        hpbar(feet + Vector2(-46, 8), int(m["hp"]), s["maxhp"], Color(0.35, 0.88, 0.45), 92)
+        label("MP %d/%d" % [int(m["mp"]), s["maxmp"]], feet + Vector2(-52, 58), 20, Color(0.75, 0.9, 1), HORIZONTAL_ALIGNMENT_CENTER, 104, 4)
+        if idx == cur_ally and not busy:
+            label("▼", feet + Vector2(-40, -232), 36, Color(1, 0.85, 0.25), HORIZONTAL_ALIGNMENT_CENTER, 80, 5)
+    sprite("yaya", Vector2(648, 958), 118)
+    nameplate(Vector2(648, 812), "芽芽", 22)
+    # 訊息＋指令
+    panel(Rect2(20, 1022, 680, 70), NAVY, GOLD, 20)
+    wrap_label(log_text, Vector2(42, 1068), 29, CREAM, 640, 2)
+    if busy:
+        return
+    if battle_menu == "main" and cur_ally >= 0:
+        var m = members[cur_ally]
+        var btn_labels = ["攻擊", "技能", "道具", "笑話考題"]
+        for k in range(4):
+            var r = Rect2(28 + (k % 2) * 348, 1106 + (k / 2) * 84, 336, 76)
+            add_btn(r, "bact_%d" % k, btn_labels[k], 36)
+        add_btn(Rect2(560, 1106 - 84, 132, 68), "bflee", "逃跑", 30)
+    elif battle_menu == "skill" and cur_ally >= 0:
+        var m = members[cur_ally]
+        var skills = learned_skills(m)
+        for k in range(mini(skills.size(), 6)):
+            var sk = D["SK"][skills[k]]
+            var r = Rect2(28 + (k % 2) * 348, 1106 + (k / 2) * 0, 336, 76)
+            r.position.y = 1106 - (mini(skills.size(), 6) - 1 - k) / 2 * 84 + ((k / 2) * 0)
+            # 由下往上兩欄排列
+            var rows = (mini(skills.size(), 6) + 1) / 2
+            r.position.y = 1106 + (k / 2) * 84 - (rows - 1) * 84
+            add_btn(r, "bskill_" + skills[k], "%s MP%d" % [sk["n"], int(sk["mp"])], 31, CREAM if int(m["mp"]) >= int(sk["mp"]) else Color(0.6, 0.6, 0.62))
+        add_btn(Rect2(560, 1022 - 84, 132, 68), "bback", "返回", 30)
+    elif battle_menu == "item":
+        var ids = []
+        for id in D["IT"]:
+            if int(G["items"].get(id, 0)) > 0:
+                ids.append(id)
+        if ids.is_empty():
+            label("沒有道具了", Vector2(28, 1150), 32, CREAM, HORIZONTAL_ALIGNMENT_LEFT, 400, 5)
+        for k in range(mini(ids.size(), 6)):
+            var rows = (mini(ids.size(), 6) + 1) / 2
+            var r = Rect2(28 + (k % 2) * 348, 1106 + (k / 2) * 84 - (rows - 1) * 84, 336, 76)
+            add_btn(r, "bitem_" + ids[k], "%s ×%d" % [D["IT"][ids[k]]["n"], int(G["items"][ids[k]])], 31)
+        add_btn(Rect2(560, 1022 - 84, 132, 68), "bback", "返回", 30)
+    elif battle_menu == "quiz" and not quiz_cur.is_empty():
+        panel(Rect2(44, 250, 632, 560), Color(0.07, 0.11, 0.26, 0.97), GOLD, 26)
+        label("笑話考題（連對 %d/5）" % quiz_streak, Vector2(76, 322), 38, Color(1, 0.9, 0.5))
+        wrap_label(quiz_cur["q"], Vector2(76, 392), 34, CREAM, 568, 4)
+        var opts = quiz_cur["opts"]
+        for k in range(opts.size()):
+            add_btn(Rect2(80, 540 + k * 88, 560, 76), "bquiz_%d" % k, "%d. %s" % [k + 1, opts[k]], 31)
+
+func learned_skills(m: Dictionary) -> Array:
+    var out = []
+    for pair in D["CLS"][m["cls"]]["sk"]:
+        if int(m["lv"]) >= int(pair[0]):
+            out.append(pair[1])
+    return out
+
+func draw_ending():
+    draw_texture_rect(tex.bg_title, Rect2(0, 0, 720, 1280), false)
+    draw_rect(Rect2(0, 0, 720, 1280), Color(0.04, 0.07, 0.16, 0.45))
+    panel(Rect2(46, 300, 628, 560), Color(0.07, 0.11, 0.24, 0.95), GOLD, 28)
+    label("台灣和平了！", Vector2(46, 410), 62, Color(1, 0.92, 0.6), HORIZONTAL_ALIGNMENT_CENTER, 628, 6)
+    wrap_label("魔王撒旦諾斯倒下了，黑霧散去。\n你和芽芽環島17站，守護了這塊土地。\n\n羈絆值：%d\n芽芽：主人，我們回家吃罐罐汪！\n\n（副本：各站暗黑頭目與稀世珍寶還等著你，繼續冒險吧！）" % int(G.get("bond", 0)), Vector2(86, 480), 33, CREAM, 548, 10)
+    add_btn(Rect2(170, 900, 380, 84), "ending_continue", "繼續冒險", 38)
+
+# ---------- 戰鬥 ----------
+func make_enemy(key: String) -> Dictionary:
+    var base = D["EN"][key]
+    var e = base.duplicate(true)
+    e["key"] = key
+    e["name"] = base.get("n", key)
+    e["maxhp"] = int(base["hp"])
+    e["hp"] = int(base["hp"])
+    e["flash"] = 0.0
+    e["boss"] = base.has("boss")
+    if key == "demon":
+        e["art"] = {"s": "demon", "c": ["#4a2a7a", "#1a0b2e"]}
+    return e
+
+func start_battle(boss: bool):
+    var i = stage()
+    battle_stage = i
+    battle_boss = boss
+    enemies = []
+    if boss:
+        if i == 16:
+            enemies.append(make_enemy("demon"))
+        else:
+            enemies.append(make_enemy("b%d" % i))
+            # 頭目護衛（精英小怪）
+            var n = city(i)["mon"].size()
+            enemies.append(make_enemy("g%d_%d" % [i, randi() % n]))
+        log_text = "頭目 %s 出現了！" % enemies[0]["name"]
+        play_music("bgm_boss")
+    else:
+        var count = 1 + (1 if randf() < 0.55 else 0) + (1 if randf() < 0.25 else 0)
+        var n = city(i)["mon"].size()
+        for k in range(count):
+            enemies.append(make_enemy("m%d_%d" % [i, randi() % n]))
+        log_text = "野生%s出現了！芽芽準備好了！" % enemies[0]["name"]
+        play_music("bgm_battle")
+    state = "battle"
+    overlay = ""
+    target_idx = 0
+    quiz_used_battle = false
+    begin_ally_turns()
+    sfx("quiz")
+
+func alive_enemies() -> Array:
+    return enemies.filter(func(e): return int(e["hp"]) > 0)
+func alive_party() -> Array:
+    var out = []
+    for idx in range(party().size()):
+        if int(party()[idx]["hp"]) > 0:
+            out.append(idx)
+    return out
+
+func begin_ally_turns():
+    ally_queue = alive_party()
+    next_ally()
+
+func next_ally():
+    battle_menu = "main"
+    if alive_enemies().is_empty():
+        battle_win()
+        return
+    while not ally_queue.is_empty():
+        cur_ally = ally_queue.pop_front()
+        if int(party()[cur_ally]["hp"]) > 0:
+            log_text = "%s 的回合（點怪物選目標）" % party()[cur_ally]["name"]
+            return
+    cur_ally = -1
+    enemy_turn()
+
+func enemy_pos(idx: int) -> Vector2:
+    var n = enemies.size()
+    return Vector2(720.0 * (idx + 1) / (n + 1) + 60, 560)
+
+func calc_damage(atk: float, defv: float, powv: float, elem_a: String, elem_d: String, crit_chance := 0.1) -> Array:
+    var crit = randf() < crit_chance
+    var dmg = atk * powv * 100.0 / (100.0 + defv * 4.0) * randf_range(0.9, 1.1) * elem_mult(elem_a, elem_d)
+    if crit:
+        dmg *= 1.7
+    return [maxi(1, int(round(dmg))), crit]
+
+func hit_enemy(idx: int, dmg: int, crit: bool, who: String):
+    var e = enemies[idx]
+    e["hp"] = int(e["hp"]) - dmg
+    e["flash"] = 0.4
+    slash_t = 0.35
+    slash_pos = enemy_pos(idx)
+    shake = 0.25
+    sfx("hit")
+    add_float(("暴擊 " if crit else "") + "-%d" % dmg, enemy_pos(idx) + Vector2(-70, -190), Color(1, 0.85, 0.2) if crit else Color.WHITE)
+    log_text = "%s！%s 受到 %d 傷害" % [who, e["name"], dmg]
+
+func ally_attack(powv: float, elem: String, who: String, all := false, magic := false):
+    var m = party()[cur_ally]
+    var s = member_stats(m)
+    var atk = float(s["mag"] if magic else s["atk"])
+    var crit_ch = 0.25 if m["cls"] == "thief" else 0.1
+    if all:
+        for idx in range(enemies.size()):
+            if int(enemies[idx]["hp"]) > 0:
+                var r = calc_damage(atk, float(enemies[idx]["def"]), powv, elem, str(enemies[idx].get("elem", "")), crit_ch)
+                hit_enemy(idx, r[0], r[1], who)
+    else:
+        if target_idx >= enemies.size() or int(enemies[target_idx]["hp"]) <= 0:
+            target_idx = enemies.find(alive_enemies()[0])
+        var r = calc_damage(atk, float(enemies[target_idx]["def"]), powv, elem, str(enemies[target_idx].get("elem", "")), crit_ch)
+        hit_enemy(target_idx, r[0], r[1], who)
+
+func after_ally_action():
+    busy = true
+    await get_tree().create_timer(0.75).timeout
+    busy = false
+    if alive_enemies().is_empty():
+        battle_win()
+        return
+    next_ally()
+
+func do_attack():
+    ally_attack(1.0, str(party()[cur_ally]["elem"]), party()[cur_ally]["name"] + " 攻擊")
+    after_ally_action()
+
+func do_skill(sid: String):
+    var m = party()[cur_ally]
+    var sk = D["SK"][sid]
+    if int(m["mp"]) < int(sk["mp"]):
+        log_text = "MP 不足！"
+        sfx("hurt")
+        return
+    m["mp"] = int(m["mp"]) - int(sk["mp"])
+    var s = member_stats(m)
+    match sk["type"]:
+        "phys", "mag":
+            var hits = int(sk.get("hits", 1))
+            for h in range(hits):
+                ally_attack(float(sk["pow"]), str(sk.get("elem", m["elem"])), "%s %s" % [m["name"], sk["n"]], sk["tgt"] == "all", sk["type"] == "mag")
+            if sk.has("steal") and randf() < 0.6:
+                var g = randi_range(10, 30 + stage() * 10)
+                G["gold"] = int(G["gold"]) + g
+                add_float("+%dG" % g, Vector2(300, 420), Color(1, 0.9, 0.4))
+        "heal":
+            sfx("heal")
+            var amount = int(s["mag"] * float(sk["pow"]) + float(sk.get("flat", 0)))
+            if sk["tgt"] == "allies":
+                for mm in party():
+                    if int(mm["hp"]) > 0:
+                        mm["hp"] = mini(member_stats(mm)["maxhp"], int(mm["hp"]) + amount)
+                log_text = "%s %s！全員回復 %d" % [m["name"], sk["n"], amount]
+            else:
+                var target = party()[0]
+                for mm in party():
+                    if int(mm["hp"]) > 0 and int(mm["hp"]) < int(target["hp"]):
+                        target = mm
+                target["hp"] = mini(member_stats(target)["maxhp"], int(target["hp"]) + amount)
+                log_text = "%s %s！%s 回復 %d" % [m["name"], sk["n"], target["name"], amount]
+            add_float("+" + str(amount), Vector2(180, 700), Color(0.5, 1, 0.6))
+        "revive":
+            sfx("heal")
+            var revived = false
+            for mm in party():
+                if int(mm["hp"]) <= 0:
+                    mm["hp"] = member_stats(mm)["maxhp"] / 2
+                    log_text = "%s 復活了！" % mm["name"]
+                    revived = true
+                    break
+            if not revived:
+                log_text = "沒有倒下的夥伴…"
+        "buff":
+            sfx("heal")
+            m["buff_def"] = int(m.get("buff_def", 0)) + 1
+            log_text = "%s %s！防禦提升" % [m["name"], sk["n"]]
+    after_ally_action()
+
+func do_item(id: String):
+    var it = D["IT"][id]
+    if int(G["items"].get(id, 0)) <= 0:
+        return
+    G["items"][id] = int(G["items"][id]) - 1
+    sfx("heal")
+    if id == "elixir":
+        for mm in party():
+            var s = member_stats(mm)
+            mm["hp"] = s["maxhp"]
+            mm["mp"] = s["maxmp"]
+        log_text = "萬靈藥！全員復活、HP/MP 全滿！"
+    elif id == "phoenix":
+        var revived = false
+        for mm in party():
+            if int(mm["hp"]) <= 0:
+                mm["hp"] = member_stats(mm)["maxhp"] / 2
+                log_text = "鳳凰之羽！%s 復活了！" % mm["name"]
+                revived = true
+                break
+        if not revived:
+            log_text = "沒有倒下的夥伴，羽毛先收好…"
+            G["items"][id] = int(G["items"][id]) + 1
+            return
+    else:
+        var target = party()[cur_ally]
+        if it.has("hp"):
+            target["hp"] = mini(member_stats(target)["maxhp"], int(target["hp"]) + int(it["hp"]))
+        if it.has("mp"):
+            target["mp"] = mini(member_stats(target)["maxmp"], int(target["mp"]) + int(it["mp"]))
+        log_text = "%s 使用%s！" % [target["name"], it["n"]]
+    after_ally_action()
+
+func quiz_pool() -> Array:
+    var pool = []
+    var i = stage()
+    for q in D["TWINFO"][i]["quiz"]:
+        pool.append(q)
+    for q in D["MAYORQ"][i]:
+        pool.append(q)
+    for q in D["BRAIN"]:
+        pool.append([q[0], q[1], q[2], q[3], "腦筋急轉彎，答對就是聰明！"])
+    for q in D["LIFEQ"]:
+        pool.append(q)
+    for q in D["FRAUDQ"]:
+        pool.append(q)
+    return pool
+
+func bag_pick(pool: Array, bag_name: String):
+    if not used_bags.has(bag_name) or used_bags[bag_name].is_empty():
+        var idxs = range(pool.size())
+        idxs.shuffle()
+        used_bags[bag_name] = idxs
+    return pool[used_bags[bag_name].pop_back()]
+
+func open_quiz():
+    var q = bag_pick(quiz_pool(), "quiz")
+    var opts = [q[1], q[2], q[3]]
+    opts.shuffle()
+    quiz_cur = {"q": q[0], "opts": opts, "answer": q[1], "explain": q[4] if q.size() > 4 else ""}
+    battle_menu = "quiz"
+
+func answer_quiz(idx: int):
+    var m = party()[cur_ally]
+    battle_menu = "main"
+    if quiz_cur["opts"][idx] == quiz_cur["answer"]:
+        quiz_streak += 1
+        sfx("quiz")
+        log_text = "答對了！%s" % quiz_cur["explain"]
+        ally_attack(2.3, "light", m["name"] + " 考題暴擊")
+        if quiz_streak >= 5:
+            quiz_streak = 0
+            var treasures = ["tw", "twm", "twb", "twd", "ts", "ta", "th", "tb"]
+            var got = treasures[randi() % treasures.size()]
+            G["gear_bag"].append(got)
+            show_dialog(["連續答對5題！獲得珍寶裝備「%s」！\n到城鎮→裝備管理穿上吧。" % D["GEAR"][got]["n"]])
+    else:
+        quiz_streak = 0
+        log_text = "答錯了…正解是「%s」。%s" % [quiz_cur["answer"], quiz_cur["explain"]]
+        sfx("hurt")
+    quiz_cur = {}
+    after_ally_action()
+
+func yaya_assist():
+    var bond = int(G["bond"])
+    if randf() > 0.3 + bond * 0.002:
+        return
+    var alive = alive_enemies()
+    if alive.is_empty():
+        return
+    sfx("bark")
+    var roll = randf()
+    if roll < 0.55:
+        var e = alive[randi() % alive.size()]
+        var idx = enemies.find(e)
+        var dmg = randi_range(6, 12) + stage() * 3 + bond / 10
+        hit_enemy(idx, dmg, false, "芽芽撲咬")
+        add_float("汪！", Vector2(600, 760), Color(1, 0.8, 0.5))
+    elif roll < 0.8:
+        var g = randi_range(8, 25 + stage() * 8)
+        G["gold"] = int(G["gold"]) + g
+        log_text = "芽芽在草叢裡找到 %d G！" % g
+        add_float("+%dG" % g, Vector2(580, 760), Color(1, 0.9, 0.4))
+        sfx("coin")
+    else:
+        for mm in party():
+            if int(mm["hp"]) > 0:
+                mm["hp"] = mini(member_stats(mm)["maxhp"], int(mm["hp"]) + 12 + stage() * 2)
+        log_text = "芽芽搖尾巴打氣，全員回復！"
+        sfx("heal")
+    G["bond"] = bond + 1
+
+func enemy_turn():
+    busy = true
+    await get_tree().create_timer(0.55).timeout
+    yaya_assist()
+    await get_tree().create_timer(0.55).timeout
+    if alive_enemies().is_empty():
+        busy = false
+        battle_win()
+        return
+    for e in enemies:
+        if int(e["hp"]) <= 0:
+            continue
+        var acts = int(e.get("acts", 1))
+        for a in range(acts):
+            var targets = alive_party()
+            if targets.is_empty():
+                break
+            var tidx = targets[randi() % targets.size()]
+            var m = party()[tidx]
+            var s = member_stats(m)
+            var defv = float(s["def"]) * (1.5 if int(m.get("buff_def", 0)) > 0 else 1.0)
+            var skill = null
+            if e.has("sk"):
+                for pair in e["sk"]:
+                    if randf() < float(pair[0]):
+                        skill = pair[1]
+                        break
+            if skill != null and skill["type"] == "heal":
+                e["hp"] = mini(int(e["maxhp"]), int(e["hp"]) + 120)
+                log_text = "%s %s，回復了！" % [e["name"], skill["n"]]
+            elif skill != null and skill["tgt"] == "all":
+                for ti in alive_party():
+                    var mm = party()[ti]
+                    var r = calc_damage(float(e["mag"] if skill["type"] == "mag" else e["atk"]), float(member_stats(mm)["def"]), float(skill["pow"]), str(skill.get("elem", e.get("elem", ""))), str(mm["elem"]), 0.05)
+                    mm["hp"] = int(mm["hp"]) - r[0]
+                shake = 0.35
+                sfx("hurt")
+                log_text = "%s %s！全員受傷" % [e["name"], skill["n"]]
+            else:
+                var powv = float(skill["pow"]) if skill != null else 1.0
+                var atk = float(e["mag"] if skill != null and skill["type"] == "mag" else e["atk"])
+                var r = calc_damage(atk, defv, powv, str(e.get("elem", "")), str(m["elem"]), 0.06)
+                var dmg = r[0]
+                # 芽芽擋招
+                if tidx == 0 and randf() < 0.18:
+                    dmg = maxi(1, dmg / 3)
+                    log_text = "芽芽擋下了攻擊！%s 只受 %d 傷害" % [m["name"], dmg]
+                    sfx("bark")
+                else:
+                    log_text = "%s %s！%s 受到 %d 傷害" % [e["name"], skill["n"] if skill != null else "攻擊", m["name"], dmg]
+                m["hp"] = int(m["hp"]) - dmg
+                shake = 0.3
+                sfx("hurt")
+                add_float("-%d" % dmg, Vector2(92 + tidx * 104 - 30, 760), Color(1, 0.45, 0.45))
+            await get_tree().create_timer(0.7).timeout
+            if alive_party().is_empty():
+                busy = false
+                battle_lose()
+                return
+    busy = false
+    begin_ally_turns()
+
+func gain_exp(m: Dictionary, amount: int) -> Array:
+    var msgs = []
+    m["exp"] = int(m["exp"]) + amount
+    while int(m["exp"]) >= exp_next(int(m["lv"])):
+        m["exp"] = int(m["exp"]) - exp_next(int(m["lv"]))
+        m["lv"] = int(m["lv"]) + 1
+        var s = member_stats(m)
+        m["hp"] = s["maxhp"]
+        m["mp"] = s["maxmp"]
+        msgs.append("%s 升級到 Lv%d！" % [m["name"], int(m["lv"])])
+        var learned = learned_skills(m)
+        var cls_skills = D["CLS"][m["cls"]]["sk"]
+        for pair in cls_skills:
+            if int(pair[0]) == int(m["lv"]):
+                msgs.append("學會新技能「%s」！" % D["SK"][pair[1]]["n"])
+    return msgs
+
+func battle_win():
+    if state != "battle":
+        return
+    busy = false
+    cur_ally = -1
+    var total_exp = 0
+    var total_gold = 0
+    var drops = []
+    for e in enemies:
+        total_exp += int(e.get("exp", 0))
+        total_gold += int(e.get("g", 0))
+        # 材料掉落
+        var i = battle_stage
+        for mat in D["MATS"][i]:
+            if mat[1] == e["name"] and randf() < 0.55:
+                G["mats"][mat[0]] = int(G["mats"].get(mat[0], 0)) + 1
+                drops.append("材料「%s」" % mat[0])
+        if randf() < 0.12:
+            var item = ["herb", "ether", "antidote"][randi() % 3]
+            G["items"][item] = int(G["items"].get(item, 0)) + 1
+            drops.append(D["IT"][item]["n"])
+    G["gold"] = int(G["gold"]) + total_gold
+    var pages = ["勝利！獲得 %d 經驗、%d G。" % [total_exp, total_gold]]
+    if not drops.is_empty():
+        pages[0] += "\n掉落：" + "、".join(drops)
+    var level_msgs = []
+    for m in party():
+        if int(m["hp"]) > 0:
+            level_msgs += gain_exp(m, total_exp)
+    if not level_msgs.is_empty():
+        sfx("levelup")
+        pages.append("\n".join(level_msgs))
+    else:
+        sfx("win")
+    var was_boss = battle_boss
+    var i = battle_stage
+    state = "map"
+    play_music("bgm_town")
+    enc_cool = 2.5
+    if was_boss:
+        if not G["boss_clear"].has(str(i)):
+            G["boss_clear"][str(i)] = true
+            var rare_id = "r%d" % i
+            G["gear_bag"].append(rare_id)
+            pages.append("打倒頭目！獲得稀世珍寶「%s」！\n到裝備管理穿上吧。" % D["GEAR"][rare_id]["n"])
+        if i == 16:
+            G["cleared"] = true
+            save_game(true)
+            show_dialog(pages)
+            state = "ending"
+            return
+        if int(G["unlocked"]) < i + 1:
+            G["unlocked"] = i + 1
+            pages.append("通往下一站【%s】的路打通了！\n城鎮→環島地圖前往。" % city(i + 1)["n"])
+    save_game(true)
+    show_dialog(pages)
+
+func battle_lose():
+    var lost = int(G["gold"]) / 10
+    G["gold"] = int(G["gold"]) - lost
+    for m in party():
+        m["hp"] = maxi(1, member_stats(m)["maxhp"] / 2)
+        m["mp"] = member_stats(m)["maxmp"] / 2
+    state = "map"
+    play_music("bgm_town")
+    enc_cool = 3.0
+    save_game(true)
+    show_dialog(["全滅了……芽芽把大家拖回城鎮休息。\n掉了 %d G（10%%）。先去旅館休息、買裝備再挑戰吧！" % lost])
+
+# ---------- 地圖互動 ----------
 func interact():
-	for n in npcs:
-		if hero_pos.distance_to(n.pos)<150: dialog=n.line; sfx("click"); return
-	if hero_pos.distance_to(Vector2(612,990))<190: start_battle(); return
-	dialog="芽芽：汪！找阿婆聊天，\n或去運河邊打洋蔥怪！"
-func start_battle():
-	state="battle"; mon_hp=mon_max; log_text="野生洋蔥怪出現了！芽芽準備好了！"; sfx("quiz")
+    var i = stage()
+    var c = city(i)
+    # 頭目
+    if hero_pos.distance_to(Vector2(360, 360)) < 150:
+        var need = []
+        for mat in D["MATS"][i]:
+            if int(G["mats"].get(mat[0], 0)) <= 0:
+                need.append("%s（打%s掉落）" % [mat[0], mat[1]])
+        var boss_name = "魔王 撒旦諾斯" if i == 16 else c["boss"][0]
+        if need.is_empty():
+            show_dialog(["封印材料齊全！挑戰頭目【%s】？" % boss_name], ["挑戰！", "先準備一下"], "boss_confirm")
+        else:
+            show_dialog(["頭目城被封印結界擋住，還缺材料：\n" + "\n".join(need) + "\n\n野外戰鬥打指定小怪收集吧！"])
+        return
+    # 地標
+    for j in range(c["lm"].size()):
+        if hero_pos.distance_to(LM_POS[j]) < 110:
+            visit_landmark(j)
+            return
+    # NPC
+    var npcs = npcs_for(i)
+    for n in npcs:
+        if hero_pos.distance_to(n["pos"]) < 110:
+            talk_npc(n)
+            return
+    show_dialog(["附近沒有可互動的對象。靠近地標★、NPC 或頭目再按互動。"])
+
+func visit_landmark(j: int):
+    var i = stage()
+    var c = city(i)
+    var lm = c["lm"][j]
+    var info = D["LMINFO"].get(lm["n"], {})
+    var pages = ["【%s】\n%s" % [lm["n"], info.get("desc", lm["d"])]]
+    var key = "%d_%d" % [i, j]
+    if not G["lm_done"].has(key):
+        G["lm_done"][key] = true
+        match lm.get("ev", "gift"):
+            "gift":
+                var g = int(lm.get("g", 60 + i * 25))
+                G["gold"] = int(G["gold"]) + g
+                if lm.has("it"):
+                    G["items"][lm["it"]] = int(G["items"].get(lm["it"], 0)) + 1
+                    pages.append("獲得 %d G 與「%s」！" % [g, D["IT"][lm["it"]]["n"]])
+                else:
+                    pages.append("發現寶箱！獲得 %d G。" % g)
+                sfx("coin")
+            "heal":
+                for m in party():
+                    m["hp"] = member_stats(m)["maxhp"]
+                pages.append("在這裡休息，HP 全員回復！")
+                sfx("heal")
+            "mp":
+                for m in party():
+                    m["mp"] = member_stats(m)["maxmp"]
+                pages.append("泉水讓 MP 全員回復！")
+                sfx("heal")
+            "shop":
+                var g = 40 + i * 15
+                G["gold"] = int(G["gold"]) + g
+                G["items"]["herb"] = int(G["items"].get("herb", 0)) + 1
+                pages.append("在地攤販請客！獲得 %d G 與藥草。" % g)
+                sfx("coin")
+            _:
+                var g = 30 + i * 10
+                G["gold"] = int(G["gold"]) + g
+                pages.append("探索發現 %d G。" % g)
+        save_game(true)
+    show_dialog(pages)
+
+func talk_npc(n: Dictionary):
+    var i = stage()
+    var c = city(i)
+    var kind = n["kind"]
+    var name = n["name"]
+    match kind:
+        "influ":
+            var g = randi_range(30, 90) + i * 10
+            G["gold"] = int(G["gold"]) + g
+            show_dialog(["%s：家人們！這位勇者太帥了，直播抖內刷起來！\n（獲得 %d G）" % [name, g]])
+            sfx("coin")
+        "mayor":
+            show_dialog(["%s：%s的路燈、公園、建設都在進行中！拜託勇者打倒頭目，還我們安寧。" % [name, c["n"]],
+                "政見我都寫在競選公報了。對了，%s" % D["TOWNINFO"][i].get("fact", "")])
+        "pres":
+            show_dialog(["%s：勇者，台灣的和平就交給你和芽芽了。團結、堅韌，我們一起守護這塊土地！" % name,
+                "芽芽：汪！（總統好！）"])
+        "star":
+            var song = D["SONGS"][randi() % D["SONGS"].size()]
+            show_dialog(["%s 唱起《%s》：%s" % [name, song[0], song[1]],
+                "歌聲讓全員精神一振，MP 回復！"])
+            for m in party():
+                m["mp"] = mini(member_stats(m)["maxmp"], int(m["mp"]) + 15)
+            sfx("heal")
+        "guru":
+            show_dialog(["%s：台股明天會漲！這支明牌保證賺，訂閱我的頻道只要 9999！" % name],
+                ["給他 200G 訂閱", "投資有賺有賠，拒絕"], "guru")
+        "joke":
+            var joke = bag_pick(D["JOKES"], "jokes")
+            var g = randi_range(10, 40)
+            G["gold"] = int(G["gold"]) + g
+            show_dialog(["%s：%s" % [name, joke[0]], "……%s\n（笑到噴飯，路人打賞 %d G）" % [joke[1], g]])
+            sfx("coin")
+        "gossip":
+            var facts = [D["TOWNINFO"][i].get("fact", ""), D["TOWNINFO"][i].get("food", "")]
+            show_dialog(["%s：我跟你說喔——%s" % [name, facts[randi() % 2]],
+                "還有啊，頭目怕的材料就是這三種：" + "、".join(D["MATS"][i].map(func(m): return m[0]))])
+        "granny":
+            for m in party():
+                m["hp"] = member_stats(m)["maxhp"]
+            show_dialog(["%s：乖孫欸，吃飽沒？阿嬤煮了%s，來來來吃一碗！" % [name, D["TOWNINFO"][i].get("food", "好料")],
+                "（全員 HP 回復！阿嬤的愛最強）"])
+            sfx("heal")
+        "taxi":
+            var topic = D["POLITICS"][randi() % D["POLITICS"].size()]
+            show_dialog(["%s：少年仔，%s" % [name, topic[0]], topic[1] + "\n（運將的政論節目結束）"])
+        "teacher":
+            var q = bag_pick(D["TWINFO"][i]["quiz"], "teacher")
+            var opts = [q[1], q[2], q[3]]
+            opts.shuffle()
+            show_dialog(["%s：%s在地考題！\n%s" % [name, c["n"], q[0]]], opts, "teacher_quiz", {"answer": q[1], "explain": q[4] if q.size() > 4 else ""})
+        "scam", "lotto", "thief", "fortune", "ring", "invest":
+            var fr = D["FRAUD"][randi() % D["FRAUD"].size()]
+            show_dialog(["%s：%s" % [name, fr[1]]],
+                ["照他說的做", "一聽二掛三查證，打165！"], "fraud", {"title": fr[0], "explain": fr[2]})
+        _:
+            show_dialog(["%s：%s" % [name, c["td"]]])
+
+func dialog_choice(idx: int):
+    var cb = dialog_cb
+    var ctx = dialog_ctx
+    dialog_pages = []
+    dialog_choices = []
+    dialog_cb = ""
+    dialog_ctx = {}
+    match cb:
+        "boss_confirm":
+            if idx == 0:
+                start_battle(true)
+        "guru":
+            if idx == 0:
+                if int(G["gold"]) >= 200:
+                    G["gold"] = int(G["gold"]) - 200
+                    show_dialog(["你付了 200G…明牌股票隔天跌停。\n投資老師早就跑了。投資有風險，保證獲利都是騙人的！"])
+                else:
+                    show_dialog(["錢不夠…老師翻白眼走人。反而躲過一劫！"])
+            else:
+                show_dialog(["你拒絕了。保證獲利、穩賺不賠——這就是詐騙話術！"])
+        "teacher_quiz":
+            # 選項文字在 dialog_choices 已清掉，用 ctx 記錄
+            pass
+        "fraud":
+            if idx == 0:
+                var lost = mini(int(G["gold"]), 150 + stage() * 30)
+                G["gold"] = int(G["gold"]) - lost
+                show_dialog(["上當了！損失 %d G。\n【%s】%s\n記住：一聽、二掛、三查證，詐騙專線 165！" % [lost, ctx["title"], ctx["explain"]]])
+                sfx("hurt")
+            else:
+                var g = 50 + stage() * 10
+                G["gold"] = int(G["gold"]) + g
+                show_dialog(["你識破詐騙並報警，警方頒發獎金 %d G！\n【%s】%s" % [g, ctx["title"], ctx["explain"]]])
+                sfx("coin")
+
+# ---------- 輸入 ----------
+func _unhandled_input(ev):
+    var pos := Vector2(-1, -1)
+    var pressed := false
+    var released := false
+    if ev is InputEventScreenTouch:
+        pos = ev.position
+        pressed = ev.pressed
+        released = not ev.pressed
+    elif ev is InputEventMouseButton and ev.button_index == MOUSE_BUTTON_LEFT:
+        pos = ev.position
+        pressed = ev.pressed
+        released = not ev.pressed
+    elif ev is InputEventScreenDrag or ev is InputEventMouseMotion:
+        if joy_active:
+            update_joy(ev.position)
+        return
+    else:
+        return
+    if released:
+        joy_active = false
+        joy = Vector2.ZERO
+        return
+    if not pressed:
+        return
+    # 對話優先
+    if not dialog_pages.is_empty():
+        if dialog_pages.size() > 1:
+            dialog_next()
+            return
+        if dialog_choices.size() > 0:
+            for b in btns:
+                if b["r"].has_point(pos) and b["id"].begins_with("choice_"):
+                    var idx = int(b["id"].substr(7))
+                    if dialog_cb == "teacher_quiz":
+                        var picked = dialog_choices[idx]
+                        var ctx = dialog_ctx
+                        dialog_pages = []
+                        dialog_choices = []
+                        dialog_cb = ""
+                        if picked == ctx["answer"]:
+                            var g = 40 + stage() * 15
+                            G["gold"] = int(G["gold"]) + g
+                            show_dialog(["答對了！%s\n地理老師獎勵 %d G。" % [ctx["explain"], g]])
+                            sfx("coin")
+                        else:
+                            show_dialog(["答錯了，正解是「%s」。%s" % [ctx["answer"], ctx["explain"]]])
+                    else:
+                        dialog_choice(idx)
+                    return
+            return
+        dialog_next()
+        return
+    # 搖桿
+    if state == "map" and overlay == "" and pos.distance_to(Vector2(118, 1145)) < 110:
+        joy_active = true
+        update_joy(pos)
+        return
+    for i in range(btns.size() - 1, -1, -1):
+        var b = btns[i]
+        if b["r"].has_point(pos):
+            on_button(b["id"])
+            return
+
+func update_joy(pos: Vector2):
+    var v = pos - Vector2(118, 1145)
+    if v.length() > 70:
+        v = v.normalized() * 70
+    joy = v / 70.0
+
+func on_button(id: String):
+    sfx("click")
+    if id == "new":
+        state = "create"
+    elif id == "continue":
+        if not load_game():
+            show_dialog(["存檔讀不到，開始新冒險吧。"])
+            state = "create"
+    elif id == "cname":
+        create_name_idx = (create_name_idx + 1) % NAME_POOL.size()
+    elif id == "cgender_m":
+        create_gender = "m"
+    elif id == "cgender_f":
+        create_gender = "f"
+    elif id.begins_with("ccls_"):
+        create_cls = id.substr(5)
+    elif id == "cstart":
+        new_game()
+    elif id == "interact":
+        interact()
+    elif id == "wild":
+        start_battle(false)
+    elif id == "town":
+        overlay = "town"
+    elif id == "close_overlay":
+        overlay = ""
+    elif id == "open_shop":
+        overlay = "shop"
+    elif id == "open_gear":
+        overlay = "gear"
+    elif id == "open_party":
+        overlay = "party"
+    elif id == "open_travel":
+        overlay = "travel"
+    elif id == "open_help":
+        overlay = "help"
+    elif id == "inn":
+        var cost = 20 + stage() * 15
+        if int(G["gold"]) >= cost:
+            G["gold"] = int(G["gold"]) - cost
+            for m in party():
+                var s = member_stats(m)
+                m["hp"] = s["maxhp"]
+                m["mp"] = s["maxmp"]
+            sfx("heal")
+            save_game(true)
+            show_dialog(["在旅館睡了一晚，全員 HP/MP 全滿！芽芽也睡飽了汪。"])
+        else:
+            show_dialog(["金幣不夠住旅館（需 %d G）。去野外戰鬥賺錢，或找阿嬤吃飯！" % cost])
+    elif id == "save":
+        save_game()
+    elif id == "recruit":
+        var rec = recruit_candidate()
+        if not rec.is_empty():
+            var ch = rec["ch"]
+            var need_lv = int(ch.get("needLv", 0))
+            var need_gold = int(ch.get("needGold", 0))
+            if int(party()[0]["lv"]) < need_lv:
+                show_dialog(["%s：你等級還不夠（需 Lv%d），練強一點再來找我。" % [ch["name"], need_lv]])
+            elif int(G["gold"]) < need_gold:
+                show_dialog(["%s：我的出場費是 %d G，先去賺錢吧。" % [ch["name"], need_gold]])
+            else:
+                G["gold"] = int(G["gold"]) - need_gold
+                G["recruited"][rec["id"]] = true
+                var lv = maxi(1, int(party()[0]["lv"]))
+                party().append(new_member(rec["id"], ch["name"], ch["cls"], ch["elem"], lv))
+                sfx("levelup")
+                save_game(true)
+                show_dialog(["%s 加入隊伍了！（%s）\n%s" % [ch["name"], D["CLS"][ch["cls"]]["n"], ch.get("desc", "")]])
+    elif id.begins_with("buy_item_"):
+        var iid = id.substr(9)
+        var price = int(D["IT"][iid]["p"])
+        if int(G["gold"]) >= price:
+            G["gold"] = int(G["gold"]) - price
+            G["items"][iid] = int(G["items"].get(iid, 0)) + 1
+            sfx("coin")
+        else:
+            show_dialog(["金幣不夠！"])
+    elif id.begins_with("buy_gear_"):
+        var gid = id.substr(9)
+        var price = int(D["GEAR"][gid]["p"])
+        if int(G["gold"]) >= price:
+            G["gold"] = int(G["gold"]) - price
+            G["gear_bag"].append(gid)
+            sfx("coin")
+            show_dialog(["買了「%s」，到裝備管理穿上。" % D["GEAR"][gid]["n"]])
+        else:
+            show_dialog(["金幣不夠！"])
+    elif id.begins_with("equip_"):
+        var idx = int(id.substr(6))
+        if idx < G["gear_bag"].size():
+            var gid = G["gear_bag"][idx]
+            var slot = D["GEAR"][gid]["slot"]
+            var hero = party()[0]
+            var old = hero["gear"].get(slot, "")
+            hero["gear"][slot] = gid
+            G["gear_bag"].remove_at(idx)
+            if old != "":
+                G["gear_bag"].append(old)
+            sfx("heal")
+    elif id == "auto_equip":
+        auto_equip()
+        show_dialog(["全隊已穿上背包裡最強的裝備！"])
+    elif id.begins_with("travel_"):
+        var dest = int(id.substr(7))
+        if dest <= int(G["unlocked"]):
+            G["stage"] = dest
+            hero_pos = Vector2(360, 880)
+            overlay = ""
+            var c = city(dest)
+            save_game(true)
+            show_dialog(["抵達【%s・%s】\n%s" % [c["n"], c["town"], c["td"]]])
+        else:
+            show_dialog(["還沒解鎖！先打倒前一站頭目。"])
+    elif id == "ending_continue":
+        state = "map"
+    elif id.begins_with("target_"):
+        target_idx = int(id.substr(7))
+    elif id == "bact_0":
+        do_attack()
+    elif id == "bact_1":
+        battle_menu = "skill"
+    elif id == "bact_2":
+        battle_menu = "item"
+    elif id == "bact_3":
+        open_quiz()
+    elif id == "bback":
+        battle_menu = "main"
+    elif id == "bflee":
+        if battle_boss:
+            log_text = "頭目戰不能逃跑！"
+        elif randf() < 0.75:
+            state = "map"
+            play_music("bgm_town")
+            enc_cool = 2.5
+            show_dialog(["成功逃跑了！芽芽跑得比誰都快。"])
+        else:
+            log_text = "逃跑失敗！"
+            ally_queue = []
+            cur_ally = -1
+            enemy_turn()
+    elif id.begins_with("bskill_"):
+        do_skill(id.substr(7))
+    elif id.begins_with("bitem_"):
+        do_item(id.substr(6))
+    elif id.begins_with("bquiz_"):
+        answer_quiz(int(id.substr(6)))
+
+func auto_equip():
+    for m in party():
+        for slot in ["weapon", "shield", "armor", "helm", "boots", "acc"]:
+            var best_idx = -1
+            var best_score = -1
+            var cur = m["gear"].get(slot, "")
+            var cur_score = gear_score(cur)
+            for idx in range(G["gear_bag"].size()):
+                var gid = G["gear_bag"][idx]
+                if D["GEAR"][gid]["slot"] == slot:
+                    var sc = gear_score(gid)
+                    if sc > best_score:
+                        best_score = sc
+                        best_idx = idx
+            if best_idx >= 0 and best_score > cur_score:
+                var gid = G["gear_bag"][best_idx]
+                m["gear"][slot] = gid
+                G["gear_bag"].remove_at(best_idx)
+                if cur != "":
+                    G["gear_bag"].append(cur)
+
+func gear_score(gid: String) -> int:
+    if gid == "" or not D["GEAR"].has(gid):
+        return 0
+    var total = 0
+    for k in D["GEAR"][gid]["st"]:
+        total += int(D["GEAR"][gid]["st"][k])
+    return total
+
+# ---------- QC 模擬 ----------
 func qc():
-	await get_tree().create_timer(.5).timeout
-	for st in ["title","map","battle"]:
-		state=st
-		if st=="map": dialog=npcs[0].line
-		if st=="battle": dialog=""; quiz_open=false
-		await get_tree().create_timer(.4).timeout
-		var img=get_viewport().get_texture().get_image()
-		img.save_png("res://qc-%s.png"%st)
-	print("QC_DONE")
-	get_tree().quit()
+    print("QC data: TW=", D["TW"].size(), " EN=", D["EN"].size(), " GEAR=", D["GEAR"].size(), " SK=", D["SK"].size(),
+        " JOKES=", D["JOKES"].size(), " BRAIN=", D["BRAIN"].size(), " FRAUDQ=", D["FRAUDQ"].size(), " LMINFO=", D["LMINFO"].size())
+    await get_tree().create_timer(0.6).timeout
+    await shot("qc-title.png")
+    state = "create"
+    await get_tree().create_timer(0.4).timeout
+    await shot("qc-create.png")
+    create_cls = "hero"
+    new_game()
+    dialog_pages = []
+    await get_tree().create_timer(0.4).timeout
+    await shot("qc-map0.png")
+    # 模擬打野怪勝利+升級
+    party()[0]["lv"] = 8
+    party().append(new_member("barn", "巴恩", "knight", "earth", 8))
+    for m in party():
+        var s = member_stats(m)
+        m["hp"] = s["maxhp"]
+        m["mp"] = s["maxmp"]
+    start_battle(false)
+    await get_tree().create_timer(0.5).timeout
+    await shot("qc-battle0.png")
+    for e in enemies:
+        e["hp"] = 1
+    do_attack()
+    await get_tree().create_timer(1.2).timeout
+    if state == "battle":
+        do_attack()
+        await get_tree().create_timer(1.2).timeout
+    if state == "battle":
+        do_attack()
+        await get_tree().create_timer(1.2).timeout
+    print("QC after wild win state=", state, " gold=", G["gold"], " exp=", party()[0]["exp"])
+    dialog_pages = []
+    # 考題
+    start_battle(false)
+    open_quiz()
+    await get_tree().create_timer(0.4).timeout
+    await shot("qc-quiz.png")
+    var correct = quiz_cur["opts"].find(quiz_cur["answer"])
+    answer_quiz(correct)
+    await get_tree().create_timer(1.2).timeout
+    print("QC quiz streak=", quiz_streak)
+    # 跳台北地圖+商店
+    state = "map"
+    G["stage"] = 12
+    G["unlocked"] = 16
+    dialog_pages = []
+    await get_tree().create_timer(0.4).timeout
+    await shot("qc-map12.png")
+    overlay = "shop"
+    await get_tree().create_timer(0.4).timeout
+    await shot("qc-shop.png")
+    overlay = "travel"
+    await get_tree().create_timer(0.4).timeout
+    await shot("qc-travel.png")
+    overlay = ""
+    # 台東魔王戰
+    G["stage"] = 16
+    party()[0]["lv"] = 32
+    for m in party():
+        var s2 = member_stats(m)
+        m["hp"] = s2["maxhp"]
+        m["mp"] = s2["maxmp"]
+    start_battle(true)
+    await get_tree().create_timer(0.5).timeout
+    await shot("qc-boss16.png")
+    # 存讀檔
+    save_game(true)
+    var gold_before = G["gold"]
+    G = {}
+    var ok = load_game()
+    print("QC save/load ok=", ok, " gold match=", G.get("gold") == gold_before, " stage=", G.get("stage"))
+    print("QC DONE")
+    get_tree().quit()
+
+func shot(name: String):
+    queue_redraw()
+    await get_tree().process_frame
+    await get_tree().process_frame
+    await RenderingServer.frame_post_draw
+    var img = get_viewport().get_texture().get_image()
+    img.save_png("user://" + name)
+    print("QC shot ", name)
